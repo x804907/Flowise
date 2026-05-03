@@ -60,6 +60,12 @@ import { Telemetry } from './telemetry'
 import { getWorkspaceSearchOptions } from '../enterprise/utils/ControllerServiceUtils'
 import { UsageCacheManager } from '../UsageCacheManager'
 import { generateTTSForResponseStream, shouldAutoPlayTTS } from './buildChatflow'
+import {
+    NodeExecutionCache,
+    INodeExecutionCacheEntry,
+    NodeExecutionCacheStatus,
+    createNodeExecutionCache
+} from './NodeExecutionCache'
 
 interface IWaitingNode {
     nodeId: string
@@ -140,6 +146,8 @@ interface IExecuteNodeParams {
     workspaceId: string
     subscriptionId: string
     productId: string
+    nodeExecutionCache?: NodeExecutionCache
+    nodeCacheEntries?: INodeExecutionCacheEntry[]
 }
 
 interface IExecuteAgentFlowParams extends Omit<IExecuteFlowParams, 'incomingInput'> {
@@ -1053,7 +1061,9 @@ const executeNode = async ({
     orgId,
     workspaceId,
     subscriptionId,
-    productId
+    productId,
+    nodeExecutionCache,
+    nodeCacheEntries = []
 }: IExecuteNodeParams): Promise<{
     result: any
     shouldStop?: boolean
@@ -1210,8 +1220,92 @@ const executeNode = async ({
             evaluationRunId
         }
 
-        // Execute node
-        let results = await newNodeInstance.run(reactFlowNodeData, finalInput, runParams)
+        const nodeName = reactFlowNode.data.name
+        const nodeLabel = reactFlowNode.data.label
+        const nodeCategory = reactFlowNode.data.category
+        let results: any
+        let cacheEntry: INodeExecutionCacheEntry | undefined
+        let cacheKey: string | null = null
+        const executionStartTime = Date.now()
+
+        if (nodeExecutionCache && nodeExecutionCache.isEnabled()) {
+            cacheKey = nodeExecutionCache.generateCacheKey(
+                nodeName,
+                nodeCategory,
+                reactFlowNodeData.inputs || {},
+                {
+                    finalInput,
+                    iterationContext: iterationContext
+                        ? { index: iterationContext.index, value: iterationContext.value }
+                        : undefined
+                }
+            )
+
+            if (cacheKey) {
+                cacheEntry = nodeExecutionCache.get(cacheKey)
+                if (cacheEntry) {
+                    logger.debug(
+                        `[Agentflow] Cache HIT - Reusing result for ${nodeLabel} (${nodeId})`
+                    )
+                    results = cacheEntry.output
+                    const hitEntry = nodeExecutionCache.markAsHit(cacheEntry)
+                    nodeCacheEntries.push(hitEntry)
+
+                    const newWorkflowExecutedData: IAgentflowExecutedData = {
+                        nodeLabel,
+                        nodeId,
+                        data: {
+                            ...reactFlowNodeData,
+                            output: results,
+                            cacheStatus: NodeExecutionCacheStatus.HIT,
+                            cacheKey: cacheKey.substring(0, 16) + '...'
+                        },
+                        previousNodeIds: reversedGraph[nodeId] || []
+                    }
+                    agentFlowExecutedData.push(newWorkflowExecutedData)
+
+                    return {
+                        result: results,
+                        agentFlowExecutedData,
+                        humanInput: updatedHumanInput
+                    }
+                }
+            }
+        }
+
+        logger.debug(`[Agentflow] Executing node: ${nodeLabel} (${nodeId})`)
+        try {
+            results = await newNodeInstance.run(reactFlowNodeData, finalInput, runParams)
+        } catch (executionError: any) {
+            if (nodeExecutionCache && cacheKey) {
+                const failedEntry = nodeExecutionCache.markAsFailed(
+                    cacheKey,
+                    nodeId,
+                    nodeName,
+                    nodeLabel,
+                    nodeCategory,
+                    reactFlowNodeData.inputs || {},
+                    executionError
+                )
+                nodeCacheEntries.push(failedEntry)
+            }
+            throw executionError
+        }
+
+        const executionTimeMs = Date.now() - executionStartTime
+        if (nodeExecutionCache && cacheKey && nodeExecutionCache.isEnabled()) {
+            const storedEntry = nodeExecutionCache.set(
+                cacheKey,
+                nodeId,
+                nodeName,
+                nodeLabel,
+                nodeCategory,
+                reactFlowNodeData.inputs || {},
+                results,
+                executionTimeMs
+            )
+            nodeCacheEntries.push(storedEntry)
+        }
 
         // Handle iteration node with recursive execution
         if (
@@ -1886,6 +1980,16 @@ export const executeAgentFlow = async ({
     let iterations = 0
     let currentHumanInput = humanInput
 
+    const nodeExecutionCache = createNodeExecutionCache(
+        undefined,
+        chatId,
+        sessionId,
+        {
+            enabled: process.env.NODE_EXECUTION_CACHE_ENABLED === 'true'
+        }
+    )
+    const nodeCacheEntries: INodeExecutionCacheEntry[] = []
+
     // For iteration calls, clear human input since they should start fresh
     if (isRecursive && iterationContext && humanInput) {
         currentHumanInput = undefined
@@ -1995,7 +2099,9 @@ export const executeAgentFlow = async ({
                 orgId,
                 workspaceId,
                 subscriptionId,
-                productId
+                productId,
+                nodeExecutionCache,
+                nodeCacheEntries
             })
 
             if (executionResult.agentFlowExecutedData) {
@@ -2310,6 +2416,13 @@ export const executeAgentFlow = async ({
     const chatMessage = await utilAddChatMessage(apiMessage, appDataSource)
 
     logger.debug(`[server]: Finished running agentflow ${chatflowid}`)
+
+    if (nodeExecutionCache.isEnabled()) {
+        const stats = nodeExecutionCache.getStats()
+        logger.debug(
+            `[Agentflow] Node execution cache stats - Total: ${stats.totalEntries}, Hits: ${stats.hitCount}, Misses: ${stats.missCount}, Failed: ${stats.failedCount}`
+        )
+    }
 
     await telemetry.sendTelemetry(
         'prediction_sent',
