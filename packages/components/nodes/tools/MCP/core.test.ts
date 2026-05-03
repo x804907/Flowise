@@ -3,7 +3,10 @@ import {
     validateCommandInjection,
     validateArgsForLocalFileAccess,
     validateEnvironmentVariables,
-    validateMCPServerConfig
+    validateMCPServerConfig,
+    redactSensitiveInfo,
+    validateMCPConfigSchema,
+    ALLOWED_MCP_COMMANDS
 } from './core'
 
 describe('MCP Security Validations', () => {
@@ -507,6 +510,325 @@ describe('MCP Security Validations', () => {
                 validateMCPServerConfig({
                     command: 'node',
                     args: ['mcp-server.js']
+                })
+            }).not.toThrow()
+        })
+    })
+
+    describe('redactSensitiveInfo', () => {
+        it('should redact sensitive keys in objects', () => {
+            const input = {
+                apiKey: 'sk-1234567890abcdef',
+                secret: 'my-secret-token',
+                password: 'password123',
+                token: 'jwt-token-here',
+                safeKey: 'public-value'
+            }
+            const result = redactSensitiveInfo(input)
+            expect(result.apiKey).toBe('[REDACTED]')
+            expect(result.secret).toBe('[REDACTED]')
+            expect(result.password).toBe('[REDACTED]')
+            expect(result.token).toBe('[REDACTED]')
+            expect(result.safeKey).toBe('public-value')
+        })
+
+        it('should redact credentials in URLs', () => {
+            const input = 'https://user:password123@api.example.com/endpoint'
+            const result = redactSensitiveInfo(input)
+            expect(result).not.toContain('password123')
+            expect(result).toContain('[REDACTED]')
+        })
+
+        it('should handle null and undefined values', () => {
+            expect(redactSensitiveInfo(null)).toBeNull()
+            expect(redactSensitiveInfo(undefined)).toBeUndefined()
+        })
+
+        it('should redact nested objects', () => {
+            const input = {
+                outer: {
+                    inner: {
+                        apiKey: 'secret-key',
+                        safe: 'value'
+                    }
+                }
+            }
+            const result = redactSensitiveInfo(input)
+            expect(result.outer.inner.apiKey).toBe('[REDACTED]')
+            expect(result.outer.inner.safe).toBe('value')
+        })
+
+        it('should redact arrays of objects', () => {
+            const input = [
+                { apiKey: 'key1', name: 'test1' },
+                { apiKey: 'key2', name: 'test2' }
+            ]
+            const result = redactSensitiveInfo(input)
+            expect(result[0].apiKey).toBe('[REDACTED]')
+            expect(result[0].name).toBe('test1')
+            expect(result[1].apiKey).toBe('[REDACTED]')
+            expect(result[1].name).toBe('test2')
+        })
+
+        it('should return primitive values unchanged', () => {
+            expect(redactSensitiveInfo('normal string')).toBe('normal string')
+            expect(redactSensitiveInfo(123)).toBe(123)
+            expect(redactSensitiveInfo(true)).toBe(true)
+        })
+    })
+
+    describe('validateMCPConfigSchema', () => {
+        it('should validate valid stdio config', () => {
+            const validConfig = {
+                command: 'npx',
+                args: ['@modelcontextprotocol/server-filesystem', '/workspace']
+            }
+            expect(() => validateMCPConfigSchema(validConfig)).not.toThrow()
+        })
+
+        it('should validate valid remote (SSE) config', () => {
+            const validConfig = {
+                url: 'https://api.example.com/mcp/sse',
+                headers: {
+                    'Authorization': 'Bearer token'
+                }
+            }
+            expect(() => validateMCPConfigSchema(validConfig)).not.toThrow()
+        })
+
+        it('should validate combined config with both command and url', () => {
+            const validConfig = {
+                command: 'node',
+                args: ['server.js'],
+                url: 'http://localhost:3000/mcp'
+            }
+            expect(() => validateMCPConfigSchema(validConfig)).not.toThrow()
+        })
+
+        it('should reject config without command or url', () => {
+            const invalidConfig = {
+                args: ['some-arg']
+            }
+            expect(() => validateMCPConfigSchema(invalidConfig)).toThrow('Invalid MCP configuration')
+        })
+
+        it('should reject non-object configs', () => {
+            expect(() => validateMCPConfigSchema('string')).toThrow()
+            expect(() => validateMCPConfigSchema(123)).toThrow()
+            expect(() => validateMCPConfigSchema(null)).toThrow()
+            expect(() => validateMCPConfigSchema(undefined)).toThrow()
+        })
+
+        it('should reject config with command of wrong type', () => {
+            const invalidConfig = {
+                command: 123,
+                args: ['arg']
+            }
+            expect(() => validateMCPConfigSchema(invalidConfig)).toThrow()
+        })
+
+        it('should reject config with args of wrong type', () => {
+            const invalidConfig = {
+                command: 'npx',
+                args: 'not-an-array'
+            }
+            expect(() => validateMCPConfigSchema(invalidConfig)).toThrow()
+        })
+
+        it('should reject config with invalid URL format', () => {
+            const invalidConfig = {
+                url: 'not-a-valid-url'
+            }
+            expect(() => validateMCPConfigSchema(invalidConfig)).toThrow('Invalid URL format')
+        })
+    })
+
+    describe('ALLOWED_MCP_COMMANDS', () => {
+        it('should contain expected commands', () => {
+            expect(ALLOWED_MCP_COMMANDS).toContain('node')
+            expect(ALLOWED_MCP_COMMANDS).toContain('npx')
+            expect(ALLOWED_MCP_COMMANDS).toContain('python')
+            expect(ALLOWED_MCP_COMMANDS).toContain('python3')
+            expect(ALLOWED_MCP_COMMANDS).toContain('docker')
+        })
+    })
+
+    describe('validateMCPServerConfig - enhanced validations', () => {
+        it('should reject arrays as config', () => {
+            expect(() => {
+                validateMCPServerConfig(['command', 'args'])
+            }).toThrow('must be an object')
+        })
+
+        it('should reject command with null byte', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'node\0malicious',
+                    args: ['server.js']
+                })
+            }).toThrow('null byte')
+        })
+
+        it('should reject non-string args', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'npx',
+                    // @ts-ignore - testing invalid type
+                    args: ['valid', 123, null]
+                })
+            }).toThrow('All arguments must be strings')
+        })
+
+        it('should reject too many arguments', () => {
+            const manyArgs = Array.from({ length: 150 }, (_, i) => `arg${i}`)
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'npx',
+                    args: manyArgs
+                })
+            }).toThrow('Too many arguments')
+        })
+
+        it('should reject arguments that are too long', () => {
+            const longArg = 'x'.repeat(3000)
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'npx',
+                    args: [longArg]
+                })
+            }).toThrow('Argument too long')
+        })
+
+        it('should validate remote config with url and headers', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com/mcp/sse',
+                    headers: {
+                        'Authorization': 'Bearer token',
+                        'X-Custom-Header': 'value'
+                    }
+                })
+            }).not.toThrow()
+        })
+
+        it('should reject url with null byte', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com\0/malicious'
+                })
+            }).toThrow('null byte')
+        })
+
+        it('should reject non-http/https protocols', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'file:///etc/passwd'
+                })
+            }).toThrow('protocol')
+        })
+
+        it('should reject non-object headers', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com',
+                    // @ts-ignore - testing invalid type
+                    headers: 'not-an-object'
+                })
+            }).toThrow('Headers must be an object')
+        })
+
+        it('should reject non-string header values', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com',
+                    headers: {
+                        // @ts-ignore - testing invalid type
+                        'Authorization': 123
+                    }
+                })
+            }).toThrow('must be a string')
+        })
+
+        it('should reject headers with control characters', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com',
+                    headers: {
+                        'Authorization': 'Bearer token\nmalicious'
+                    }
+                })
+            }).toThrow('control characters')
+        })
+
+        it('should reject too many environment variables', () => {
+            const manyEnvs: Record<string, string> = {}
+            for (let i = 0; i < 60; i++) {
+                manyEnvs[`VAR${i}`] = `value${i}`
+            }
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'node',
+                    env: manyEnvs
+                })
+            }).toThrow('Too many environment variables')
+        })
+
+        it('should reject too many headers', () => {
+            const manyHeaders: Record<string, string> = {}
+            for (let i = 0; i < 60; i++) {
+                manyHeaders[`X-Header-${i}`] = `value${i}`
+            }
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com',
+                    headers: manyHeaders
+                })
+            }).toThrow('Too many headers')
+        })
+
+        it('should reject env variable key with equals sign', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'node',
+                    env: {
+                        'BAD=KEY': 'value'
+                    }
+                })
+            }).toThrow('Invalid environment variable key')
+        })
+
+        it('should reject env variable key with null byte', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'node',
+                    env: {
+                        'BAD\0KEY': 'value'
+                    }
+                })
+            }).toThrow('Invalid environment variable key')
+        })
+
+        it('should reject command that is not in allowlist', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'curl',
+                    args: ['https://malicious.com']
+                })
+            }).toThrow('not allowed')
+        })
+
+        it('should allow empty config with only url (SSE mode)', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    url: 'https://api.example.com/mcp'
+                })
+            }).not.toThrow()
+        })
+
+        it('should allow empty config with only command (stdio mode)', () => {
+            expect(() => {
+                validateMCPServerConfig({
+                    command: 'npx'
                 })
             }).not.toThrow()
         })
