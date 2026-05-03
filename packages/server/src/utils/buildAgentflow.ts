@@ -306,6 +306,30 @@ export const findCheckpointToRecover = (
     return null
 }
 
+export const serializeWaitingNode = (waitingNode: IWaitingNode): ICheckpointWaitingNode => {
+    return {
+        nodeId: waitingNode.nodeId,
+        receivedInputs: Object.fromEntries(waitingNode.receivedInputs.entries()),
+        expectedInputs: Array.from(waitingNode.expectedInputs),
+        isConditional: waitingNode.isConditional,
+        conditionalGroups: Object.fromEntries(
+            Array.from(waitingNode.conditionalGroups.entries()).map(([k, v]) => [k, [...v]])
+        )
+    }
+}
+
+export const deserializeWaitingNode = (checkpointNode: ICheckpointWaitingNode): IWaitingNode => {
+    return {
+        nodeId: checkpointNode.nodeId,
+        receivedInputs: new Map(Object.entries(checkpointNode.receivedInputs)),
+        expectedInputs: new Set(checkpointNode.expectedInputs),
+        isConditional: checkpointNode.isConditional,
+        conditionalGroups: new Map(
+            Object.entries(checkpointNode.conditionalGroups).map(([k, v]) => [k, new Set(v)])
+        )
+    }
+}
+
 export const buildCheckpointData = (
     failedNodeId: string,
     failedNodeLabel: string,
@@ -315,7 +339,12 @@ export const buildCheckpointData = (
     configHash: string,
     sessionId: string,
     agentflowId: string,
-    workspaceId: string
+    workspaceId: string,
+    loopCounts: Map<string, number>,
+    nodeExecutionQueue: INodeQueue[],
+    waitingNodes: Map<string, IWaitingNode>,
+    agentflowRuntime: IAgentFlowRuntime,
+    completedNodeIds: string[]
 ): ICheckpointData => {
     return {
         failedNodeId,
@@ -327,7 +356,16 @@ export const buildCheckpointData = (
         configHash,
         sessionId,
         agentflowId,
-        workspaceId
+        workspaceId,
+        loopCounts: Object.fromEntries(loopCounts.entries()),
+        nodeExecutionQueue: cloneDeep(nodeExecutionQueue),
+        waitingNodes: Array.from(waitingNodes.values()).map(serializeWaitingNode),
+        agentflowRuntime: {
+            state: cloneDeep(agentflowRuntime.state || {}),
+            chatHistory: cloneDeep(agentflowRuntime.chatHistory || []),
+            form: cloneDeep(agentflowRuntime.form || {})
+        },
+        completedNodeIds: [...completedNodeIds]
     }
 }
 
@@ -1937,64 +1975,71 @@ export const executeAgentFlow = async ({
         // Update humanInput with the resolved startNodeId
         humanInput.startNodeId = startNodeId
     } else if (recoverFromCheckpoint && recoveredCheckpointData) {
-        logger.debug(`  🔄 Recovering from checkpoint...`)
+        logger.debug(`  🔄 Recovering from checkpoint (EXACT RESTORATION)...`)
 
-        const successfulNodes = recoveredCheckpointData.successfulNodes
-        const failedNodeId = recoveredCheckpointData.failedNodeId
+        const checkpoint = recoveredCheckpointData
 
-        agentFlowExecutedData = [...successfulNodes]
+        logger.debug(`     Checkpoint details:`)
+        logger.debug(`       Failed node: ${checkpoint.failedNodeId} (${checkpoint.failedNodeLabel})`)
+        logger.debug(`       Failure reason: ${checkpoint.failureReason}`)
+        logger.debug(`       Failed at: ${checkpoint.failedAt}`)
+        logger.debug(`       Completed nodes (${checkpoint.completedNodeIds.length}): ${checkpoint.completedNodeIds.join(', ')}`)
+        logger.debug(`       Queue size: ${checkpoint.nodeExecutionQueue.length}`)
+        logger.debug(`       Waiting nodes: ${checkpoint.waitingNodes.length}`)
+        logger.debug(`       Loop counts: ${JSON.stringify(checkpoint.loopCounts)}`)
 
-        const successfulNodeIds = new Set(successfulNodes.map((n) => n.nodeId))
-        logger.debug(`     Successful nodes (${successfulNodeIds.size}): ${Array.from(successfulNodeIds).join(', ')}`)
+        agentFlowExecutedData = cloneDeep(checkpoint.successfulNodes)
 
-        const nodeToNodeData = new Map<string, IAgentflowExecutedData>()
-        for (const nodeData of successfulNodes) {
-            nodeToNodeData.set(nodeData.nodeId, nodeData)
+        for (const [loopNodeId, count] of Object.entries(checkpoint.loopCounts)) {
+            loopCounts.set(loopNodeId, count)
+        }
+        if (Object.keys(checkpoint.loopCounts).length > 0) {
+            logger.debug(`     Restored loop counts: ${JSON.stringify(Object.fromEntries(loopCounts.entries()))}`)
         }
 
-        for (const [nodeId, nodeData] of nodeToNodeData.entries()) {
-            const childNodeIds = graph[nodeId] || []
-            for (const childId of childNodeIds) {
-                if (successfulNodeIds.has(childId)) continue
+        nodeExecutionQueue.length = 0
+        for (const item of checkpoint.nodeExecutionQueue) {
+            nodeExecutionQueue.push(cloneDeep(item))
+        }
+        logger.debug(`     Restored queue: [${nodeExecutionQueue.map((n) => n.nodeId).join(', ')}]`)
 
-                let waitingNode = waitingNodes.get(childId)
-                if (!waitingNode) {
-                    waitingNode = setupNodeDependencies(childId, edges, nodes)
-                    waitingNodes.set(childId, waitingNode)
-                }
+        waitingNodes.clear()
+        for (const checkpointNode of checkpoint.waitingNodes) {
+            const waitingNode = deserializeWaitingNode(checkpointNode)
+            waitingNodes.set(waitingNode.nodeId, waitingNode)
+        }
+        logger.debug(`     Restored waiting nodes (${waitingNodes.size}): [${Array.from(waitingNodes.keys()).join(', ')}]`)
 
-                const output = nodeData.data?.output
-                waitingNode.receivedInputs.set(nodeId, output)
-                logger.debug(`     Pre-loading input from ${nodeId} to ${childId}`)
-            }
+        if (checkpoint.agentflowRuntime) {
+            agentflowRuntime.state = cloneDeep(checkpoint.agentflowRuntime.state || {})
+            agentflowRuntime.chatHistory = cloneDeep(checkpoint.agentflowRuntime.chatHistory || [])
+            agentflowRuntime.form = cloneDeep(checkpoint.agentflowRuntime.form || {})
+            logger.debug(`     Restored runtime state:`)
+            logger.debug(`       State keys: ${Object.keys(agentflowRuntime.state).join(', ')}`)
+            logger.debug(`       Chat history count: ${agentflowRuntime.chatHistory.length}`)
+            logger.debug(`       Form keys: ${Object.keys(agentflowRuntime.form).join(', ')}`)
         }
 
-        for (const [childId, waitingNode] of waitingNodes.entries()) {
-            if (hasReceivedRequiredInputs(waitingNode)) {
-                logger.debug(`     Node ${childId} is ready to execute from checkpoint`)
-                waitingNodes.delete(childId)
-                nodeExecutionQueue.push({
-                    nodeId: childId,
-                    data: combineNodeInputs(waitingNode.receivedInputs),
-                    inputs: Object.fromEntries(waitingNode.receivedInputs)
-                })
-            }
-        }
+        if (nodeExecutionQueue.length === 0 && checkpoint.failedNodeId) {
+            logger.debug(`     Queue is empty but checkpoint has failed node ${checkpoint.failedNodeId}. Checking if failed node should be re-queued...`)
 
-        if (nodeExecutionQueue.length === 0) {
-            const failedNode = nodes.find((n) => n.id === failedNodeId)
+            const failedNode = nodes.find((n) => n.id === checkpoint.failedNodeId)
             if (failedNode) {
-                logger.debug(`     Failed node ${failedNodeId} has dependencies, checking if they are all satisfied...`)
+                const deps = reversedGraph[checkpoint.failedNodeId] || []
+                const completedNodeIdsSet = new Set(checkpoint.completedNodeIds)
+                const allDepsCompleted = deps.every((depId) => completedNodeIdsSet.has(depId))
 
-                const deps = reversedGraph[failedNodeId] || []
-                const allDepsSuccessful = deps.every((depId) => successfulNodeIds.has(depId))
+                if (allDepsCompleted) {
+                    logger.debug(`       All dependencies (${deps.join(', ')}) are completed. Re-queuing failed node ${checkpoint.failedNodeId}`)
 
-                if (allDepsSuccessful) {
-                    logger.debug(`     All dependencies for ${failedNodeId} are successful, adding to queue directly`)
+                    const depDataMap = new Map<string, IAgentflowExecutedData>()
+                    for (const execData of checkpoint.successfulNodes) {
+                        depDataMap.set(execData.nodeId, execData)
+                    }
 
-                    const waitingNode = setupNodeDependencies(failedNodeId, edges, nodes)
+                    const waitingNode = setupNodeDependencies(checkpoint.failedNodeId, edges, nodes)
                     for (const depId of deps) {
-                        const depData = nodeToNodeData.get(depId)
+                        const depData = depDataMap.get(depId)
                         if (depData?.data?.output) {
                             waitingNode.receivedInputs.set(depId, depData.data.output)
                         }
@@ -2002,40 +2047,31 @@ export const executeAgentFlow = async ({
 
                     if (hasReceivedRequiredInputs(waitingNode)) {
                         nodeExecutionQueue.push({
-                            nodeId: failedNodeId,
+                            nodeId: checkpoint.failedNodeId,
                             data: combineNodeInputs(waitingNode.receivedInputs),
                             inputs: Object.fromEntries(waitingNode.receivedInputs)
                         })
+                        logger.debug(`       Queued failed node ${checkpoint.failedNodeId} for retry`)
                     }
+                } else {
+                    logger.debug(`       Not all dependencies are completed. Dependencies: ${deps.join(', ')}, Completed: ${Array.from(completedNodeIdsSet).join(', ')}`)
                 }
             }
         }
 
         if (nodeExecutionQueue.length === 0) {
-            logger.debug(`     No nodes ready, falling back to starting nodes`)
+            logger.debug(`     ⚠️ Queue is still empty after restoration! Falling back to starting nodes...`)
             const { startingNodeIds: startingNodeIdsFromFlow } = getStartingNode(nodeDependencies)
             startingNodeIds.push(...startingNodeIdsFromFlow)
             checkForMultipleStartNodes(startingNodeIds, isRecursive, nodes)
         } else {
-            logger.debug(`     Nodes to execute from checkpoint: ${nodeExecutionQueue.map((n) => n.nodeId).join(', ')}`)
-        }
-
-        let recoveredState: ICommonObject = {}
-        for (const execData of successfulNodes.reverse()) {
-            if (execData.data.state) {
-                recoveredState = execData.data.state
-                break
-            }
-        }
-        if (Object.keys(recoveredState).length > 0) {
-            agentflowRuntime.state = recoveredState
-            logger.debug(`     Recovered state: ${JSON.stringify(recoveredState).substring(0, 100)}...`)
+            logger.debug(`     ✅ Queue is ready with ${nodeExecutionQueue.length} item(s)`)
         }
 
         newExecution = await addExecution(appDataSource, chatflowid, agentFlowExecutedData, sessionId, workspaceId)
         parentExecutionId = newExecution.id
 
-        logger.debug(`  ✅ Checkpoint recovery setup complete`)
+        logger.debug(`  ✅ Checkpoint recovery completed. Ready to continue execution.`)
     } else if (isRecursive && parentExecutionId) {
         const { startingNodeIds: startingNodeIdsFromFlow } = getStartingNode(nodeDependencies)
         startingNodeIds.push(...startingNodeIdsFromFlow)
@@ -2340,24 +2376,34 @@ export const executeAgentFlow = async ({
                 error: errorMessage
             }
 
-            if (enableCheckpointRecovery && !isAborted && successfulNodes.length > 0) {
+            if (enableCheckpointRecovery && !isAborted) {
+                const completedNodeIds = agentFlowExecutedData.filter((d) => d.status === 'FINISHED').map((d) => d.nodeId)
+
                 const checkpointData = buildCheckpointData(
                     currentNode.nodeId,
                     reactFlowNode.data.label,
                     errorMessage,
-                    successfulNodes,
+                    agentFlowExecutedData.filter((d) => d.status === 'FINISHED'),
                     currentInputHash,
                     currentConfigHash,
                     sessionId,
                     chatflowid,
-                    workspaceId
+                    workspaceId,
+                    loopCounts,
+                    nodeExecutionQueue,
+                    waitingNodes,
+                    agentflowRuntime,
+                    completedNodeIds
                 )
                 errorNodeData.checkpointData = JSON.stringify(checkpointData)
 
                 logger.debug(`  💾 Saved checkpoint data:`)
                 logger.debug(`     Failed node: ${currentNode.nodeId} (${reactFlowNode.data.label})`)
                 logger.debug(`     Error: ${errorMessage}`)
-                logger.debug(`     Successful nodes: ${successfulNodes.length}`)
+                logger.debug(`     Completed nodes (${completedNodeIds.length}): ${completedNodeIds.join(', ')}`)
+                logger.debug(`     Queue size: ${nodeExecutionQueue.length}`)
+                logger.debug(`     Waiting nodes: ${waitingNodes.size}`)
+                logger.debug(`     Loop counts: ${JSON.stringify(Object.fromEntries(loopCounts.entries()))}`)
                 logger.debug(`     Input hash: ${currentInputHash.substring(0, 16)}...`)
                 logger.debug(`     Config hash: ${currentConfigHash.substring(0, 16)}...`)
             }

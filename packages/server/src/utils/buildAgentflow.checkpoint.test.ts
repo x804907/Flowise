@@ -1,5 +1,21 @@
-import { generateHash, calculateInputHash, calculateConfigHash, buildCheckpointData, findCheckpointToRecover, isObjectNotEmpty } from './buildAgentflow'
-import { IncomingAgentflowInput, IReactFlowNode, IAgentflowExecutedData, ICheckpointData, IExecution } from '../Interface'
+import {
+    generateHash,
+    calculateInputHash,
+    calculateConfigHash,
+    buildCheckpointData,
+    findCheckpointToRecover,
+    isObjectNotEmpty,
+    serializeWaitingNode,
+    deserializeWaitingNode
+} from './buildAgentflow'
+import {
+    IncomingAgentflowInput,
+    IReactFlowNode,
+    IAgentflowExecutedData,
+    ICheckpointData,
+    ICheckpointWaitingNode,
+    IWaitingNode
+} from '../Interface'
 
 describe('checkpoint recovery utilities', () => {
     describe('generateHash', () => {
@@ -75,6 +91,30 @@ describe('checkpoint recovery utilities', () => {
             }
             expect(calculateInputHash(input1)).not.toBe(calculateInputHash(input2))
         })
+
+        it('should generate different hash for different uploads', () => {
+            const input1: IncomingAgentflowInput = {
+                question: 'Hi',
+                uploads: [{ name: 'file1.txt', data: 'data1', mime: 'text/plain' }]
+            }
+            const input2: IncomingAgentflowInput = {
+                question: 'Hi',
+                uploads: [{ name: 'file2.txt', data: 'data2', mime: 'text/plain' }]
+            }
+            expect(calculateInputHash(input1)).not.toBe(calculateInputHash(input2))
+        })
+
+        it('should generate different hash for different history', () => {
+            const input1: IncomingAgentflowInput = {
+                question: 'Hi',
+                history: [{ message: 'Hello', type: 'apiMessage' }]
+            }
+            const input2: IncomingAgentflowInput = {
+                question: 'Hi',
+                history: [{ message: 'World', type: 'apiMessage' }]
+            }
+            expect(calculateInputHash(input1)).not.toBe(calculateInputHash(input2))
+        })
     })
 
     describe('calculateConfigHash', () => {
@@ -146,6 +186,72 @@ describe('checkpoint recovery utilities', () => {
             ]
             expect(calculateConfigHash(nodes1)).toBe(calculateConfigHash(nodes2))
         })
+
+        it('should ignore stickyNoteAgentflow nodes', () => {
+            const nodes1 = [
+                createNode('node1', 'startAgentflow'),
+                createNode('note1', 'stickyNoteAgentflow', { content: 'Note 1' })
+            ]
+            const nodes2 = [
+                createNode('node1', 'startAgentflow'),
+                createNode('note1', 'stickyNoteAgentflow', { content: 'Note 2' })
+            ]
+            expect(calculateConfigHash(nodes1)).toBe(calculateConfigHash(nodes2))
+        })
+    })
+
+    describe('serializeWaitingNode / deserializeWaitingNode', () => {
+        const createWaitingNode = (nodeId: string, receivedInputs: Record<string, any> = {}): IWaitingNode => ({
+            nodeId,
+            receivedInputs: new Map(Object.entries(receivedInputs)),
+            expectedInputs: new Set(['node1', 'node2']),
+            isConditional: true,
+            conditionalGroups: new Map([
+                ['group1', new Set(['node1'])],
+                ['group2', new Set(['node2', 'node3'])]
+            ])
+        })
+
+        it('should serialize and deserialize correctly', () => {
+            const original = createWaitingNode('node1', { node1: { output: 'value1' } })
+            const serialized = serializeWaitingNode(original)
+            const deserialized = deserializeWaitingNode(serialized)
+
+            expect(deserialized.nodeId).toBe(original.nodeId)
+            expect(deserialized.isConditional).toBe(original.isConditional)
+            expect(deserialized.receivedInputs).toEqual(original.receivedInputs)
+            expect(deserialized.expectedInputs).toEqual(original.expectedInputs)
+            expect(deserialized.conditionalGroups.size).toBe(original.conditionalGroups.size)
+        })
+
+        it('should convert Map to plain object for serialization', () => {
+            const original = createWaitingNode('node1', { nodeA: { output: 'test' } })
+            const serialized = serializeWaitingNode(original)
+
+            expect(serialized.nodeId).toBe('node1')
+            expect(typeof serialized.receivedInputs).toBe('object')
+            expect(Array.isArray(serialized.receivedInputs)).toBe(false)
+            expect(serialized.receivedInputs).toHaveProperty('nodeA')
+            expect(serialized.expectedInputs).toEqual(['node1', 'node2'])
+            expect(serialized.conditionalGroups).toHaveProperty('group1')
+            expect(serialized.conditionalGroups['group1']).toEqual(['node1'])
+        })
+
+        it('should handle empty waiting node', () => {
+            const original: IWaitingNode = {
+                nodeId: 'empty-node',
+                receivedInputs: new Map(),
+                expectedInputs: new Set(),
+                isConditional: false,
+                conditionalGroups: new Map()
+            }
+            const serialized = serializeWaitingNode(original)
+            const deserialized = deserializeWaitingNode(serialized)
+
+            expect(deserialized.receivedInputs.size).toBe(0)
+            expect(deserialized.expectedInputs.size).toBe(0)
+            expect(deserialized.conditionalGroups.size).toBe(0)
+        })
     })
 
     describe('buildCheckpointData', () => {
@@ -166,7 +272,38 @@ describe('checkpoint recovery utilities', () => {
             }
         ]
 
-        it('should build checkpoint data correctly', () => {
+        const createLoopCounts = () => new Map<string, number>([['loop-node', 3]])
+
+        const createNodeExecutionQueue = () => [
+            { nodeId: 'node3', data: { input: 'data3' }, inputs: { node2: { output: 'test' } } },
+            { nodeId: 'node4', data: { input: 'data4' }, inputs: {} }
+        ]
+
+        const createWaitingNodes = () => {
+            const map = new Map<string, IWaitingNode>()
+            map.set('waiting-node', {
+                nodeId: 'waiting-node',
+                receivedInputs: new Map([['node2', { output: 'partial' }]]),
+                expectedInputs: new Set(['node2', 'node3']),
+                isConditional: false,
+                conditionalGroups: new Map()
+            })
+            return map
+        }
+
+        const createAgentflowRuntime = () => ({
+            state: { key: 'value', counter: 5 },
+            chatHistory: [{ role: 'user', content: 'Hello' }],
+            form: { name: 'Test', age: 25 }
+        })
+
+        it('should build checkpoint data with all runtime state', () => {
+            const loopCounts = createLoopCounts()
+            const nodeExecutionQueue = createNodeExecutionQueue()
+            const waitingNodes = createWaitingNodes()
+            const agentflowRuntime = createAgentflowRuntime()
+            const completedNodeIds = ['node1', 'node2']
+
             const checkpoint = buildCheckpointData(
                 'node3',
                 'Failed Node',
@@ -176,7 +313,12 @@ describe('checkpoint recovery utilities', () => {
                 'config-hash-456',
                 'session-1',
                 'flow-1',
-                'workspace-1'
+                'workspace-1',
+                loopCounts,
+                nodeExecutionQueue,
+                waitingNodes,
+                agentflowRuntime,
+                completedNodeIds
             )
 
             expect(checkpoint.failedNodeId).toBe('node3')
@@ -188,25 +330,52 @@ describe('checkpoint recovery utilities', () => {
             expect(checkpoint.sessionId).toBe('session-1')
             expect(checkpoint.agentflowId).toBe('flow-1')
             expect(checkpoint.workspaceId).toBe('workspace-1')
-            expect(checkpoint.failedAt).toBeInstanceOf(Date)
+            expect(checkpoint.completedNodeIds).toEqual(completedNodeIds)
+
+            expect(checkpoint.loopCounts).toEqual({ 'loop-node': 3 })
+            expect(checkpoint.nodeExecutionQueue).toHaveLength(2)
+            expect(checkpoint.nodeExecutionQueue[0].nodeId).toBe('node3')
+            expect(checkpoint.waitingNodes).toHaveLength(1)
+            expect(checkpoint.waitingNodes[0].nodeId).toBe('waiting-node')
+
+            expect(checkpoint.agentflowRuntime.state).toEqual(agentflowRuntime.state)
+            expect(checkpoint.agentflowRuntime.chatHistory).toEqual(agentflowRuntime.chatHistory)
+            expect(checkpoint.agentflowRuntime.form).toEqual(agentflowRuntime.form)
         })
 
-        it('should deep clone successful nodes', () => {
-            const originalNodes = [...successfulNodes]
+        it('should deep clone all data to prevent mutations', () => {
+            const loopCounts = createLoopCounts()
+            const nodeExecutionQueue = createNodeExecutionQueue()
+            const waitingNodes = createWaitingNodes()
+            const agentflowRuntime = createAgentflowRuntime()
+            const completedNodeIds = ['node1']
+
             const checkpoint = buildCheckpointData(
-                'node3',
+                'node2',
                 'Failed',
                 'Error',
-                originalNodes,
+                successfulNodes,
                 'hash',
                 'hash',
                 'session',
                 'flow',
-                'workspace'
+                'ws',
+                loopCounts,
+                nodeExecutionQueue,
+                waitingNodes,
+                agentflowRuntime,
+                completedNodeIds
             )
 
-            expect(checkpoint.successfulNodes).not.toBe(originalNodes)
-            expect(checkpoint.successfulNodes).toEqual(originalNodes)
+            loopCounts.set('new-loop', 10)
+            nodeExecutionQueue.push({ nodeId: 'new', data: {}, inputs: {} })
+            waitingNodes.clear()
+            agentflowRuntime.state.newKey = 'newValue'
+
+            expect(checkpoint.loopCounts).not.toHaveProperty('new-loop')
+            expect(checkpoint.nodeExecutionQueue).toHaveLength(2)
+            expect(checkpoint.waitingNodes).toHaveLength(1)
+            expect(checkpoint.agentflowRuntime.state).not.toHaveProperty('newKey')
         })
     })
 
@@ -259,7 +428,12 @@ describe('checkpoint recovery utilities', () => {
                 configHash,
                 sessionId,
                 agentflowId,
-                workspaceId
+                workspaceId,
+                loopCounts: {},
+                nodeExecutionQueue: [],
+                waitingNodes: [],
+                agentflowRuntime: { state: {}, chatHistory: [], form: {} },
+                completedNodeIds: ['node1']
             }
 
             const executionData = [
@@ -352,40 +526,53 @@ describe('checkpoint recovery utilities', () => {
             expect(result).toBeNull()
         })
 
-        it('should return null when no successful nodes in checkpoint', () => {
-            const executionData = [
+        it('should return null when subsequent execution was successful', () => {
+            const failedExecution = createCheckpointExecution('exec1', 'session1', 'flow1', 'ws1', 'hash1', 'hash2')
+            const successfulExecution = createExecution('exec2', 'FINISHED', 'session1', 'flow1', 'ws1', [
                 {
                     nodeId: 'node1',
                     nodeLabel: 'Start',
-                    data: {
-                        id: 'node1',
-                        name: 'startAgentflow',
-                        error: 'Error',
-                        checkpointData: JSON.stringify({
-                            failedNodeId: 'node1',
-                            failedNodeLabel: 'Start',
-                            failureReason: 'Error',
-                            failedAt: new Date(),
-                            successfulNodes: [],
-                            inputHash: 'hash1',
-                            configHash: 'hash2',
-                            sessionId: 'session1',
-                            agentflowId: 'flow1',
-                            workspaceId: 'ws1'
-                        })
-                    },
+                    data: { id: 'node1', name: 'startAgentflow', output: {} },
                     previousNodeIds: [],
-                    status: 'ERROR'
+                    status: 'FINISHED'
+                },
+                {
+                    nodeId: 'node2',
+                    nodeLabel: 'LLM',
+                    data: { id: 'node2', name: 'llmAgentflow', output: {} },
+                    previousNodeIds: ['node1'],
+                    status: 'FINISHED'
                 }
-            ]
+            ])
 
-            const executions = [
-                createExecution('exec1', 'ERROR', 'session1', 'flow1', 'ws1', executionData)
-            ]
+            const executions = [successfulExecution, failedExecution]
 
             const result = findCheckpointToRecover(executions, 'hash1', 'hash2', 'session1', 'flow1', 'ws1')
 
             expect(result).toBeNull()
+        })
+
+        it('should handle malformed execution data gracefully', () => {
+            const malformedExecution: any = {
+                id: 'exec1',
+                state: 'ERROR',
+                sessionId: 'session1',
+                agentflowId: 'flow1',
+                workspaceId: 'ws1',
+                executionData: 'not-valid-json',
+                createdDate: new Date(),
+                updatedDate: new Date(),
+                stoppedDate: new Date()
+            }
+
+            const validExecution = createCheckpointExecution('exec2', 'session1', 'flow1', 'ws1', 'hash1', 'hash2')
+
+            const executions = [malformedExecution, validExecution]
+
+            const result = findCheckpointToRecover(executions, 'hash1', 'hash2', 'session1', 'flow1', 'ws1')
+
+            expect(result).not.toBeNull()
+            expect(result?.execution.id).toBe('exec2')
         })
     })
 
