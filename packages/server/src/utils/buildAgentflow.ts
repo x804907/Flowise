@@ -30,7 +30,8 @@ import {
     IComponentNodes,
     INodeOverrides,
     IVariableOverride,
-    INodeDirectedGraph
+    INodeDirectedGraph,
+    ICheckpointData
 } from '../Interface'
 import {
     RUNTIME_MESSAGES_LENGTH_VAR_PREFIX,
@@ -211,6 +212,123 @@ const updateExecution = async (appDataSource: DataSource, executionId: string, w
 
     appDataSource.getRepository(Execution).merge(execution, updateExecution)
     await appDataSource.getRepository(Execution).save(execution)
+}
+
+export const generateHash = (data: any): string => {
+    const crypto = require('crypto')
+    const str = typeof data === 'string' ? data : JSON.stringify(data)
+    return crypto.createHash('sha256').update(str).digest('hex')
+}
+
+export const calculateInputHash = (incomingInput: IncomingAgentflowInput): string => {
+    const hashData: any = {}
+    if (incomingInput.question !== undefined && incomingInput.question !== null) {
+        hashData.question = incomingInput.question
+    }
+    if (incomingInput.form !== undefined && incomingInput.form !== null) {
+        hashData.form = incomingInput.form
+    }
+    if (incomingInput.overrideConfig !== undefined && incomingInput.overrideConfig !== null) {
+        const configCopy = cloneDeep(incomingInput.overrideConfig)
+        delete configCopy.sessionId
+        delete configCopy.chatId
+        hashData.overrideConfig = configCopy
+    }
+    if (incomingInput.history !== undefined && incomingInput.history !== null) {
+        hashData.history = incomingInput.history
+    }
+    return generateHash(hashData)
+}
+
+export const calculateConfigHash = (nodes: IReactFlowNode[]): string => {
+    const nodeConfigs: any[] = []
+    const sortedNodes = [...nodes].sort((a, b) => a.id.localeCompare(b.id))
+    for (const node of sortedNodes) {
+        if (node.data.name === 'stickyNoteAgentflow') continue
+        const config: any = {
+            id: node.id,
+            name: node.data.name,
+            label: node.data.label,
+            inputs: cloneDeep(node.data.inputs || {})
+        }
+        if (config.inputs) {
+            const sensitiveKeys = ['apiKey', 'secret', 'password', 'token', 'credential', 'privateKey']
+            for (const key of Object.keys(config.inputs)) {
+                const lowerKey = key.toLowerCase()
+                if (sensitiveKeys.some((sk) => lowerKey.includes(sk))) {
+                    config.inputs[key] = '[MASKED]'
+                }
+            }
+        }
+        nodeConfigs.push(config)
+    }
+    return generateHash(nodeConfigs)
+}
+
+export const findCheckpointToRecover = (
+    previousExecutions: Execution[],
+    currentInputHash: string,
+    currentConfigHash: string,
+    sessionId: string,
+    agentflowId: string,
+    workspaceId: string
+): { execution: Execution; checkpointData: ICheckpointData } | null => {
+    for (const execution of previousExecutions) {
+        if (execution.state !== 'ERROR') continue
+        if (execution.sessionId !== sessionId) continue
+        if (execution.agentflowId !== agentflowId) continue
+        if (execution.workspaceId !== workspaceId) continue
+
+        try {
+            const executionData = JSON.parse(execution.executionData) as IAgentflowExecutedData[]
+            if (!Array.isArray(executionData) || executionData.length === 0) continue
+
+            const errorNode = executionData.find((d) => d.status === 'ERROR')
+            if (!errorNode) continue
+
+            const successfulNodes = executionData.filter((d) => d.status === 'FINISHED')
+            if (successfulNodes.length === 0) continue
+
+            const checkpointDataStr = errorNode.data?.checkpointData
+            if (!checkpointDataStr) continue
+
+            const checkpointData: ICheckpointData =
+                typeof checkpointDataStr === 'string' ? JSON.parse(checkpointDataStr) : checkpointDataStr
+
+            if (checkpointData.inputHash === currentInputHash && checkpointData.configHash === currentConfigHash) {
+                return { execution, checkpointData }
+            }
+        } catch (e) {
+            logger.debug(`Error parsing checkpoint data from execution ${execution.id}: ${e}`)
+            continue
+        }
+    }
+    return null
+}
+
+export const buildCheckpointData = (
+    failedNodeId: string,
+    failedNodeLabel: string,
+    failureReason: string,
+    successfulNodes: IAgentflowExecutedData[],
+    inputHash: string,
+    configHash: string,
+    sessionId: string,
+    agentflowId: string,
+    workspaceId: string
+): ICheckpointData => {
+    return {
+        failedNodeId,
+        failedNodeLabel,
+        failureReason,
+        failedAt: new Date(),
+        successfulNodes: cloneDeep(successfulNodes),
+        inputHash,
+        configHash,
+        sessionId,
+        agentflowId,
+        workspaceId
+    }
 }
 
 export const resolveVariables = async (
@@ -1599,8 +1717,25 @@ export const executeAgentFlow = async ({
     }
 
     let previousExecution: Execution | undefined
+    let enableCheckpointRecovery = false
+    let currentInputHash = ''
+    let currentConfigHash = ''
+    let recoverFromCheckpoint = false
+    let recoveredCheckpointData: ICheckpointData | null = null
 
-    // If not a recursive call or parent execution not found, proceed normally
+    if (!isRecursive) {
+        const startAgentflowNode = nodes.find((node) => node.data.name === 'startAgentflow')
+        enableCheckpointRecovery = !!(startAgentflowNode?.data.inputs?.enableCheckpointRecovery)
+
+        if (enableCheckpointRecovery) {
+            currentInputHash = calculateInputHash(incomingInput)
+            currentConfigHash = calculateConfigHash(nodes)
+            logger.debug(`  📋 Checkpoint recovery enabled`)
+            logger.debug(`     Input hash: ${currentInputHash.substring(0, 16)}...`)
+            logger.debug(`     Config hash: ${currentConfigHash.substring(0, 16)}...`)
+        }
+    }
+
     if (!isRecursive) {
         const previousExecutions = await appDataSource.getRepository(Execution).find({
             where: {
@@ -1615,6 +1750,28 @@ export const executeAgentFlow = async ({
 
         if (previousExecutions.length) {
             previousExecution = previousExecutions[0]
+        }
+
+        if (enableCheckpointRecovery && !humanInput && previousExecutions.length > 0) {
+            const checkpointResult = findCheckpointToRecover(
+                previousExecutions,
+                currentInputHash,
+                currentConfigHash,
+                sessionId,
+                chatflowid,
+                workspaceId
+            )
+
+            if (checkpointResult) {
+                logger.debug(`  🔄 Found recoverable checkpoint from previous execution:`)
+                logger.debug(`     Failed node: ${checkpointResult.checkpointData.failedNodeId} (${checkpointResult.checkpointData.failedNodeLabel})`)
+                logger.debug(`     Failure reason: ${checkpointResult.checkpointData.failureReason}`)
+                logger.debug(`     Successful nodes: ${checkpointResult.checkpointData.successfulNodes.length}`)
+
+                recoverFromCheckpoint = true
+                recoveredCheckpointData = checkpointResult.checkpointData
+                previousExecution = checkpointResult.execution
+            }
         }
     }
 
@@ -1779,6 +1936,106 @@ export const executeAgentFlow = async ({
 
         // Update humanInput with the resolved startNodeId
         humanInput.startNodeId = startNodeId
+    } else if (recoverFromCheckpoint && recoveredCheckpointData) {
+        logger.debug(`  🔄 Recovering from checkpoint...`)
+
+        const successfulNodes = recoveredCheckpointData.successfulNodes
+        const failedNodeId = recoveredCheckpointData.failedNodeId
+
+        agentFlowExecutedData = [...successfulNodes]
+
+        const successfulNodeIds = new Set(successfulNodes.map((n) => n.nodeId))
+        logger.debug(`     Successful nodes (${successfulNodeIds.size}): ${Array.from(successfulNodeIds).join(', ')}`)
+
+        const nodeToNodeData = new Map<string, IAgentflowExecutedData>()
+        for (const nodeData of successfulNodes) {
+            nodeToNodeData.set(nodeData.nodeId, nodeData)
+        }
+
+        for (const [nodeId, nodeData] of nodeToNodeData.entries()) {
+            const childNodeIds = graph[nodeId] || []
+            for (const childId of childNodeIds) {
+                if (successfulNodeIds.has(childId)) continue
+
+                let waitingNode = waitingNodes.get(childId)
+                if (!waitingNode) {
+                    waitingNode = setupNodeDependencies(childId, edges, nodes)
+                    waitingNodes.set(childId, waitingNode)
+                }
+
+                const output = nodeData.data?.output
+                waitingNode.receivedInputs.set(nodeId, output)
+                logger.debug(`     Pre-loading input from ${nodeId} to ${childId}`)
+            }
+        }
+
+        for (const [childId, waitingNode] of waitingNodes.entries()) {
+            if (hasReceivedRequiredInputs(waitingNode)) {
+                logger.debug(`     Node ${childId} is ready to execute from checkpoint`)
+                waitingNodes.delete(childId)
+                nodeExecutionQueue.push({
+                    nodeId: childId,
+                    data: combineNodeInputs(waitingNode.receivedInputs),
+                    inputs: Object.fromEntries(waitingNode.receivedInputs)
+                })
+            }
+        }
+
+        if (nodeExecutionQueue.length === 0) {
+            const failedNode = nodes.find((n) => n.id === failedNodeId)
+            if (failedNode) {
+                logger.debug(`     Failed node ${failedNodeId} has dependencies, checking if they are all satisfied...`)
+
+                const deps = reversedGraph[failedNodeId] || []
+                const allDepsSuccessful = deps.every((depId) => successfulNodeIds.has(depId))
+
+                if (allDepsSuccessful) {
+                    logger.debug(`     All dependencies for ${failedNodeId} are successful, adding to queue directly`)
+
+                    const waitingNode = setupNodeDependencies(failedNodeId, edges, nodes)
+                    for (const depId of deps) {
+                        const depData = nodeToNodeData.get(depId)
+                        if (depData?.data?.output) {
+                            waitingNode.receivedInputs.set(depId, depData.data.output)
+                        }
+                    }
+
+                    if (hasReceivedRequiredInputs(waitingNode)) {
+                        nodeExecutionQueue.push({
+                            nodeId: failedNodeId,
+                            data: combineNodeInputs(waitingNode.receivedInputs),
+                            inputs: Object.fromEntries(waitingNode.receivedInputs)
+                        })
+                    }
+                }
+            }
+        }
+
+        if (nodeExecutionQueue.length === 0) {
+            logger.debug(`     No nodes ready, falling back to starting nodes`)
+            const { startingNodeIds: startingNodeIdsFromFlow } = getStartingNode(nodeDependencies)
+            startingNodeIds.push(...startingNodeIdsFromFlow)
+            checkForMultipleStartNodes(startingNodeIds, isRecursive, nodes)
+        } else {
+            logger.debug(`     Nodes to execute from checkpoint: ${nodeExecutionQueue.map((n) => n.nodeId).join(', ')}`)
+        }
+
+        let recoveredState: ICommonObject = {}
+        for (const execData of successfulNodes.reverse()) {
+            if (execData.data.state) {
+                recoveredState = execData.data.state
+                break
+            }
+        }
+        if (Object.keys(recoveredState).length > 0) {
+            agentflowRuntime.state = recoveredState
+            logger.debug(`     Recovered state: ${JSON.stringify(recoveredState).substring(0, 100)}...`)
+        }
+
+        newExecution = await addExecution(appDataSource, chatflowid, agentFlowExecutedData, sessionId, workspaceId)
+        parentExecutionId = newExecution.id
+
+        logger.debug(`  ✅ Checkpoint recovery setup complete`)
     } else if (isRecursive && parentExecutionId) {
         const { startingNodeIds: startingNodeIdsFromFlow } = getStartingNode(nodeDependencies)
         startingNodeIds.push(...startingNodeIdsFromFlow)
@@ -2075,20 +2332,44 @@ export const executeAgentFlow = async ({
 
             status = errorStatus
 
-            // Add error info to execution data
+            const successfulNodes = agentFlowExecutedData.filter((d) => d.status === 'FINISHED')
+
+            const errorNodeData: any = {
+                id: currentNode.nodeId,
+                name: reactFlowNode.data.name,
+                error: errorMessage
+            }
+
+            if (enableCheckpointRecovery && !isAborted && successfulNodes.length > 0) {
+                const checkpointData = buildCheckpointData(
+                    currentNode.nodeId,
+                    reactFlowNode.data.label,
+                    errorMessage,
+                    successfulNodes,
+                    currentInputHash,
+                    currentConfigHash,
+                    sessionId,
+                    chatflowid,
+                    workspaceId
+                )
+                errorNodeData.checkpointData = JSON.stringify(checkpointData)
+
+                logger.debug(`  💾 Saved checkpoint data:`)
+                logger.debug(`     Failed node: ${currentNode.nodeId} (${reactFlowNode.data.label})`)
+                logger.debug(`     Error: ${errorMessage}`)
+                logger.debug(`     Successful nodes: ${successfulNodes.length}`)
+                logger.debug(`     Input hash: ${currentInputHash.substring(0, 16)}...`)
+                logger.debug(`     Config hash: ${currentConfigHash.substring(0, 16)}...`)
+            }
+
             agentFlowExecutedData.push({
                 nodeId: currentNode.nodeId,
                 nodeLabel: reactFlowNode.data.label,
                 previousNodeIds: reversedGraph[currentNode.nodeId] || [],
-                data: {
-                    id: currentNode.nodeId,
-                    name: reactFlowNode.data.name,
-                    error: errorMessage
-                },
+                data: errorNodeData,
                 status: errorStatus
             })
 
-            // Stream events to client
             sseStreamer?.streamNextAgentFlowEvent(chatId, {
                 nodeId: currentNode.nodeId,
                 nodeLabel: reactFlowNode.data.label,

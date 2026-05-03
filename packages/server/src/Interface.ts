@@ -347,6 +347,23 @@ export interface IAgentflowExecutedData {
     status?: ExecutionState
 }
 
+export interface ICheckpointData {
+    failedNodeId: string
+    failedNodeLabel: string
+    failureReason: string
+    failedAt: Date
+    successfulNodes: IAgentflowExecutedData[]
+    inputHash: string
+    configHash: string
+    sessionId: string
+    agentflowId: string
+    workspaceId: string
+}
+
+export interface ICheckpointRecoveryOptions {
+    enableCheckpointRecovery: boolean
+}
+
 export interface IMessage {
     message: string
     type: MessageType
