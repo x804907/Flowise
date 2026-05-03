@@ -152,6 +152,8 @@ interface IExecuteNodeParams {
 
 interface IExecuteAgentFlowParams extends Omit<IExecuteFlowParams, 'incomingInput'> {
     incomingInput: IncomingAgentflowInput
+    nodeExecutionCache?: NodeExecutionCache
+    nodeCacheEntries?: INodeExecutionCacheEntry[]
 }
 
 const MAX_LOOP_COUNT = process.env.MAX_LOOP_COUNT ? parseInt(process.env.MAX_LOOP_COUNT) : 10
@@ -1382,7 +1384,9 @@ const executeNode = async ({
                             orgId,
                             workspaceId,
                             subscriptionId,
-                            productId
+                            productId,
+                            nodeExecutionCache,
+                            nodeCacheEntries
                         })
 
                         // Store the result
@@ -1611,7 +1615,9 @@ export const executeAgentFlow = async ({
     orgId,
     workspaceId,
     subscriptionId,
-    productId
+    productId,
+    nodeExecutionCache: externalNodeExecutionCache,
+    nodeCacheEntries: externalNodeCacheEntries
 }: IExecuteAgentFlowParams) => {
     logger.debug('\n🚀 Starting flow execution')
 
@@ -1980,7 +1986,7 @@ export const executeAgentFlow = async ({
     let iterations = 0
     let currentHumanInput = humanInput
 
-    const nodeExecutionCache = createNodeExecutionCache(
+    const nodeExecutionCache = externalNodeExecutionCache ?? createNodeExecutionCache(
         undefined,
         chatId,
         sessionId,
@@ -1988,7 +1994,7 @@ export const executeAgentFlow = async ({
             enabled: process.env.NODE_EXECUTION_CACHE_ENABLED === 'true'
         }
     )
-    const nodeCacheEntries: INodeExecutionCacheEntry[] = []
+    const nodeCacheEntries = externalNodeCacheEntries ?? []
 
     // For iteration calls, clear human input since they should start fresh
     if (isRecursive && iterationContext && humanInput) {
