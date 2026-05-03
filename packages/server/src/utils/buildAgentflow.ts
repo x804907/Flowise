@@ -60,6 +60,11 @@ import { Telemetry } from './telemetry'
 import { getWorkspaceSearchOptions } from '../enterprise/utils/ControllerServiceUtils'
 import { UsageCacheManager } from '../UsageCacheManager'
 import { generateTTSForResponseStream, shouldAutoPlayTTS } from './buildChatflow'
+import {
+    ExecutionContext,
+    ExecutionType,
+    TraceEventType
+} from '../execution'
 
 interface IWaitingNode {
     nodeId: string
@@ -1530,6 +1535,33 @@ export const executeAgentFlow = async ({
     const sessionId = iterationContext?.sessionId || overrideConfig.sessionId || chatId
     const humanInput: IHumanInput | undefined = incomingInput.humanInput
 
+    const executionContext = new ExecutionContext({
+        chatflowId: chatflowid,
+        chatId,
+        sessionId,
+        type: ExecutionType.AGENTFLOW,
+        parentExecutionId,
+        abortController: abortController,
+        isRecursive,
+        iterationContext
+    })
+
+    executionContext.trace.addEvent({
+        type: TraceEventType.START,
+        input: {
+            question,
+            form,
+            isRecursive
+        },
+        metadata: {
+            chatflowId: chatflowid,
+            orgId,
+            workspaceId
+        }
+    })
+
+    logger.debug(`[server]: [${orgId}]: AgentFlow execution started: ${executionContext.executionId}`)
+
     // Validate history schema if provided
     if (incomingInput.history && incomingInput.history.length > 0) {
         if (!validateHistorySchema(incomingInput.history)) {
@@ -2112,6 +2144,19 @@ export const executeAgentFlow = async ({
                 await analyticHandlers.onChainError(parentTraceIds, errorMessage, true)
             }
 
+            const finalStats = executionContext.getFinalStats()
+            executionContext.trace.addEvent({
+                type: TraceEventType.ERROR,
+                output: {
+                    errorMessage,
+                    nodeId: currentNode.nodeId,
+                    nodeLabel: reactFlowNode.data.label
+                },
+                metadata: finalStats
+            })
+
+            logger.debug(`[server]: [${orgId}]: AgentFlow execution failed: ${executionContext.executionId}, error: ${errorMessage}`)
+
             throw new Error(errorMessage)
         }
 
@@ -2213,11 +2258,25 @@ export const executeAgentFlow = async ({
     }
 
     if (isRecursive) {
+        const finalStats = executionContext.getFinalStats()
+        executionContext.trace.addEvent({
+            type: TraceEventType.END,
+            output: {
+                isRecursive: true,
+                status,
+                contentLength: content.length
+            },
+            metadata: finalStats
+        })
+
+        logger.debug(`[server]: [${orgId}]: Recursive AgentFlow execution completed: ${executionContext.executionId}, stats: ${JSON.stringify(finalStats)}`)
+
         return {
             agentFlowExecutedData,
             agentflowRuntime,
             status,
-            text: content
+            text: content,
+            executionId: executionContext.executionId
         }
     }
 
@@ -2360,6 +2419,19 @@ export const executeAgentFlow = async ({
             )
         }
     }
+
+    const finalStats = executionContext.getFinalStats()
+    executionContext.trace.addEvent({
+        type: TraceEventType.END,
+        output: {
+            status,
+            resultTextLength: result.text?.length,
+            hasAction: !!result.action
+        },
+        metadata: finalStats
+    })
+
+    logger.debug(`[server]: [${orgId}]: AgentFlow execution completed: ${executionContext.executionId}, stats: ${JSON.stringify(finalStats)}`)
 
     return result
 }

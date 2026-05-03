@@ -72,6 +72,14 @@ import { OMIT_QUEUE_JOB_DATA } from './constants'
 import { executeAgentFlow } from './buildAgentflow'
 import { Workspace } from '../enterprise/database/entities/workspace.entity'
 import { Organization } from '../enterprise/database/entities/organization.entity'
+import {
+    ExecutionContext,
+    ExecutionType,
+    TraceEventType
+} from '../execution'
+import {
+    IExecuteFlowExtendedParams
+} from '../Interface.Execution'
 
 const shouldAutoPlayTTS = (textToSpeechConfig: string | undefined | null): boolean => {
     if (!textToSpeechConfig) return false
@@ -319,8 +327,11 @@ export const executeFlow = async ({
     orgId,
     workspaceId,
     subscriptionId,
-    productId
-}: IExecuteFlowParams) => {
+    productId,
+    isRecursive,
+    parentExecutionId,
+    iterationContext
+}: IExecuteFlowParams & IExecuteFlowExtendedParams) => {
     // Ensure incomingInput has all required properties with default values
     incomingInput = {
         history: [],
@@ -335,6 +346,35 @@ export const executeFlow = async ({
     const streaming = incomingInput.streaming ?? false
     const userMessageDateTime = new Date()
     const chatflowid = chatflow.id
+
+    const isAgentFlowV2 = chatflow.type === 'AGENTFLOW'
+    const executionContext = new ExecutionContext({
+        chatflowId: chatflowid,
+        chatId,
+        sessionId: incomingInput.sessionId || chatId,
+        type: isAgentFlowV2 ? ExecutionType.AGENTFLOW : ExecutionType.CHATFLOW,
+        parentExecutionId,
+        abortController: signal,
+        isRecursive,
+        iterationContext
+    })
+
+    executionContext.trace.addEvent({
+        type: TraceEventType.START,
+        input: {
+            question,
+            chatType,
+            isInternal,
+            isRecursive
+        },
+        metadata: {
+            chatflowId: chatflowid,
+            orgId,
+            workspaceId
+        }
+    })
+
+    logger.debug(`[server]: [${orgId}]: Execution started: ${executionContext.executionId}`)
 
     /* Process file uploads from the chat
      * - Images
@@ -478,9 +518,8 @@ export const executeFlow = async ({
         }
     }
 
-    const isAgentFlowV2 = chatflow.type === 'AGENTFLOW'
     if (isAgentFlowV2) {
-        return executeAgentFlow({
+        const result = await executeAgentFlow({
             componentNodes,
             incomingInput,
             chatflow,
@@ -501,8 +540,25 @@ export const executeFlow = async ({
             orgId,
             workspaceId,
             subscriptionId,
-            productId
+            productId,
+            parentExecutionId: executionContext.executionId,
+            isRecursive,
+            iterationContext
         })
+
+        const finalStats = executionContext.getFinalStats()
+        executionContext.trace.addEvent({
+            type: TraceEventType.END,
+            output: {
+                hasResult: !!result,
+                executionId: executionContext.executionId
+            },
+            metadata: finalStats
+        })
+
+        logger.debug(`[server]: [${orgId}]: Execution completed: ${executionContext.executionId}, stats: ${JSON.stringify(finalStats)}`)
+
+        return result
     }
 
     /*** Get chatflows and prepare data  ***/
@@ -729,8 +785,33 @@ export const executeFlow = async ({
             if (finalAction && Object.keys(finalAction).length) result.action = finalAction
             if (Object.keys(setVariableNodesOutput).length) result.flowVariables = setVariableNodesOutput
             result.followUpPrompts = JSON.stringify(apiMessage.followUpPrompts)
+
+            const finalStats = executionContext.getFinalStats()
+            executionContext.trace.addEvent({
+                type: TraceEventType.END,
+                output: {
+                    hasResult: true,
+                    resultTextLength: result.text?.length,
+                    executionId: executionContext.executionId
+                },
+                metadata: finalStats
+            })
+
+            logger.debug(`[server]: [${orgId}]: Execution completed: ${executionContext.executionId}, stats: ${JSON.stringify(finalStats)}`)
+
             return result
         }
+
+        const finalStats = executionContext.getFinalStats()
+        executionContext.trace.addEvent({
+            type: TraceEventType.END,
+            output: {
+                hasResult: false,
+                executionId: executionContext.executionId
+            },
+            metadata: finalStats
+        })
+
         return undefined
     } else {
         let chatflowConfig: ICommonObject = {}
@@ -929,6 +1010,19 @@ export const executeFlow = async ({
             }
             await generateTTSForResponseStream(result.text, chatflow.textToSpeech, options, chatId, chatMessage?.id, sseStreamer, signal)
         }
+
+        const finalStats = executionContext.getFinalStats()
+        executionContext.trace.addEvent({
+            type: TraceEventType.END,
+            output: {
+                hasResult: true,
+                resultTextLength: result.text?.length,
+                executionId: executionContext.executionId
+            },
+            metadata: finalStats
+        })
+
+        logger.debug(`[server]: [${orgId}]: Execution completed: ${executionContext.executionId}, stats: ${JSON.stringify(finalStats)}`)
 
         return result
     }
