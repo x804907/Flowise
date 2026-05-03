@@ -9,5 +9,8 @@ export {
     validateCommandInjection,
     validateEnvironmentVariables,
     validateCommandFlags,
-    validateMCPServerConfig
+    validateMCPServerConfig,
+    validateMCPConfigSchema,
+    redactSensitiveInfo,
+    ALLOWED_MCP_COMMANDS
 } from './tools/MCP/core'

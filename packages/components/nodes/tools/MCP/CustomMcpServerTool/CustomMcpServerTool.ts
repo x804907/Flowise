@@ -1,6 +1,6 @@
 import { Tool } from '@langchain/core/tools'
 import { ICommonObject, IDatabaseEntity, INode, INodeData, INodeOptionsValue, INodeParams } from '../../../../src/Interface'
-import { MCPToolkit } from '../core'
+import { MCPToolkit, validateMCPServerConfig, redactSensitiveInfo } from '../core'
 import { decryptCredentialData } from '../../../../src/utils'
 import { DataSource } from 'typeorm'
 
@@ -158,6 +158,14 @@ class CustomMcpServerTool implements INode {
         const serverParams: any = {
             url: serverRecord.serverUrl,
             ...(Object.keys(headers).length > 0 ? { headers } : {})
+        }
+
+        try {
+            validateMCPServerConfig(serverParams)
+        } catch (validationError) {
+            const redactedConfig = redactSensitiveInfo(serverParams)
+            console.error(`[MCP Security] CustomMcpServerTool validation failed for config: ${JSON.stringify(redactedConfig)}`)
+            throw new Error(`MCP server config validation failed: ${(validationError as Error).message}`)
         }
 
         if (options.cachePool) {
