@@ -503,3 +503,6 @@ export * from './Interface.DocumentStore'
 
 // Evaluations related
 export * from './Interface.Evaluation'
+
+// Execution context related
+export * from './Interface.Execution'
