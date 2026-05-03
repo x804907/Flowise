@@ -347,6 +347,26 @@ export interface IAgentflowExecutedData {
     status?: ExecutionState
 }
 
+export interface ICheckpointWaitingNode {
+    nodeId: string
+    receivedInputs: Record<string, any>
+    expectedInputs: string[]
+    isConditional: boolean
+    conditionalGroups: Record<string, string[]>
+}
+
+export interface ICheckpointQueueItem {
+    nodeId: string
+    data: any
+    inputs: Record<string, any>
+}
+
+export interface ICheckpointAgentflowRuntime {
+    state: Record<string, any>
+    chatHistory: any[]
+    form: Record<string, any>
+}
+
 export interface ICheckpointData {
     failedNodeId: string
     failedNodeLabel: string
@@ -358,6 +378,12 @@ export interface ICheckpointData {
     sessionId: string
     agentflowId: string
     workspaceId: string
+
+    loopCounts: Record<string, number>
+    nodeExecutionQueue: ICheckpointQueueItem[]
+    waitingNodes: ICheckpointWaitingNode[]
+    agentflowRuntime: ICheckpointAgentflowRuntime
+    completedNodeIds: string[]
 }
 
 export interface ICheckpointRecoveryOptions {
