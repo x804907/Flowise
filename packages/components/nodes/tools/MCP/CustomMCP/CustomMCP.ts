@@ -1,9 +1,51 @@
 import { Tool } from '@langchain/core/tools'
 import { ICommonObject, IDatabaseEntity, INode, INodeData, INodeOptionsValue, INodeParams } from '../../../../src/Interface'
-import { MCPToolkit, validateMCPServerConfig } from '../core'
-import { getVars, prepareSandboxVars, parseJsonBody } from '../../../../src/utils'
+import { MCPToolkit, validateMCPServerConfig, redactSensitiveInfo } from '../core'
+import { getVars, prepareSandboxVars } from '../../../../src/utils'
 import { DataSource } from 'typeorm'
 import hash from 'object-hash'
+import { z } from 'zod/v3'
+
+const MAX_CONFIG_SIZE = 64 * 1024
+
+const isSecurityCheckEnabled = (): boolean => {
+    const securityCheck = process.env.CUSTOM_MCP_SECURITY_CHECK
+    if (securityCheck === undefined || securityCheck === null) {
+        return true
+    }
+    const lowerCheck = securityCheck.toLowerCase().trim()
+    if (lowerCheck === 'false' || lowerCheck === '0' || lowerCheck === 'no') {
+        console.warn(
+            '[MCP Security] WARNING: CUSTOM_MCP_SECURITY_CHECK is disabled. This is strongly discouraged in production environments.'
+        )
+        return false
+    }
+    return true
+}
+
+const parseMCPServerConfig = (configString: string): any => {
+    if (typeof configString !== 'string') {
+        throw new Error('MCP Server Config must be a string')
+    }
+
+    if (configString.length === 0) {
+        throw new Error('MCP Server Config cannot be empty')
+    }
+
+    if (configString.length > MAX_CONFIG_SIZE) {
+        throw new Error(`MCP Server Config too large: maximum ${MAX_CONFIG_SIZE} bytes allowed`)
+    }
+
+    if (configString.includes('\0')) {
+        throw new Error('MCP Server Config contains null byte')
+    }
+
+    try {
+        return JSON.parse(configString)
+    } catch (jsonError) {
+        throw new Error(`Invalid JSON format in MCP Server Config: ${(jsonError as Error).message}`)
+    }
+}
 
 const mcpServerConfig = `{
     "command": "npx",
@@ -130,31 +172,30 @@ class Custom_MCP implements INode {
     }
 
     async getTools(nodeData: INodeData, options: ICommonObject): Promise<Tool[]> {
-        const mcpServerConfig = nodeData.inputs?.mcpServerConfig as string
-        if (!mcpServerConfig) {
+        const mcpServerConfigRaw = nodeData.inputs?.mcpServerConfig as string
+        if (!mcpServerConfigRaw) {
             throw new Error('MCP Server Config is required')
         }
 
         let sandbox: ICommonObject = {}
         const workspaceId = options?.searchOptions?.workspaceId?._value || options?.workspaceId
 
-        if (mcpServerConfig.includes('$vars')) {
+        if (mcpServerConfigRaw.includes('$vars')) {
             const appDataSource = options.appDataSource as DataSource
             const databaseEntities = options.databaseEntities as IDatabaseEntity
-            // If options.workspaceId is not set, create a new options object with the workspaceId for getVars.
             const optionsWithWorkspaceId = options.workspaceId ? options : { ...options, workspaceId }
             const variables = await getVars(appDataSource, databaseEntities, nodeData, optionsWithWorkspaceId)
             sandbox['$vars'] = prepareSandboxVars(variables)
         }
 
-        let canonicalConfig
+        let parsedConfig: any
         try {
-            canonicalConfig = JSON.parse(mcpServerConfig)
-        } catch (e) {
-            canonicalConfig = mcpServerConfig
+            parsedConfig = parseMCPServerConfig(mcpServerConfigRaw)
+        } catch (parseError) {
+            throw new Error(`MCP Config parse error: ${(parseError as Error).message}`)
         }
 
-        const cacheKey = hash({ workspaceId, canonicalConfig, sandbox })
+        const cacheKey = hash({ workspaceId, canonicalConfig: parsedConfig, sandbox })
 
         if (options.cachePool) {
             const cachedResult = await options.cachePool.getMCPCache(cacheKey)
@@ -165,23 +206,23 @@ class Custom_MCP implements INode {
 
         try {
             let serverParams
-            if (typeof mcpServerConfig === 'object') {
-                serverParams = substituteVariablesInObject(mcpServerConfig, sandbox)
-            } else if (typeof mcpServerConfig === 'string') {
-                const substitutedString = substituteVariablesInString(mcpServerConfig, sandbox)
-                const serverParamsString = convertToValidJSONString(substitutedString)
-                serverParams = JSON.parse(serverParamsString)
+            if (typeof parsedConfig === 'object' && parsedConfig !== null) {
+                serverParams = substituteVariablesInObject(parsedConfig, sandbox)
+            } else {
+                throw new Error('Invalid MCP config: expected an object')
             }
 
-            if (process.env.CUSTOM_MCP_SECURITY_CHECK !== 'false') {
+            const securityEnabled = isSecurityCheckEnabled()
+            if (securityEnabled) {
                 try {
                     validateMCPServerConfig(serverParams)
-                } catch (error) {
-                    throw new Error(`Security validation failed: ${error.message}`)
+                } catch (validationError) {
+                    const redactedConfig = redactSensitiveInfo(serverParams)
+                    console.error(`[MCP Security] Validation failed for config: ${JSON.stringify(redactedConfig)}`)
+                    throw new Error(`Security validation failed: ${(validationError as Error).message}`)
                 }
             }
 
-            // Compatible with stdio and SSE
             let toolkit: MCPToolkit
             if (process.env.CUSTOM_MCP_PROTOCOL === 'sse') {
                 toolkit = new MCPToolkit(serverParams, 'sse')
@@ -201,7 +242,8 @@ class Custom_MCP implements INode {
 
             return tools as Tool[]
         } catch (error) {
-            throw new Error(`Invalid MCP Server Config: ${error}`)
+            const errorMessage = error instanceof Error ? error.message : String(error)
+            throw new Error(`MCP Server Config error: ${errorMessage}`)
         }
     }
 }
@@ -265,16 +307,6 @@ function substituteVariablesInString(str: string, sandbox: any): string {
             return match
         }
     })
-}
-
-function convertToValidJSONString(inputString: string) {
-    try {
-        const jsObject = parseJsonBody(inputString)
-        return JSON.stringify(jsObject, null, 2)
-    } catch (error) {
-        console.error('Error converting to JSON:', error)
-        return ''
-    }
 }
 
 module.exports = { nodeClass: Custom_MCP }

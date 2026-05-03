@@ -5,6 +5,99 @@ import { BaseToolkit, tool, Tool } from '@langchain/core/tools'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { checkDenyList, secureFetch } from '../../../src/httpSecurity'
+import { z } from 'zod/v3'
+
+const SENSITIVE_KEY_PATTERNS = [
+    /api[_\-]?key/i,
+    /secret/i,
+    /password/i,
+    /token/i,
+    /credential/i,
+    /auth[_\-]?token/i,
+    /bearer/i,
+    /authorization/i,
+    /x-api-key/i,
+    /private[_\-]?key/i,
+    /access[_\-]?token/i,
+    /refresh[_\-]?token/i,
+    /client[_\-]?secret/i
+]
+
+const REDACTED_VALUE = '[REDACTED]'
+
+export const redactSensitiveInfo = (value: any): any => {
+    if (value === null || value === undefined) {
+        return value
+    }
+
+    if (typeof value === 'string') {
+        const urlPattern = /^(https?|ftp|file):\/\/([^:]+):([^@]+)@/i
+        if (urlPattern.test(value)) {
+            return value.replace(urlPattern, (match, protocol, user, pass) => {
+                return `${protocol}://${user}:${REDACTED_VALUE}@`
+            })
+        }
+        if (value.length > 8 && /^[A-Za-z0-9_\-+/=]+$/.test(value) && value.length > 16) {
+            if (SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(value.substring(0, 20)))) {
+                return REDACTED_VALUE
+            }
+        }
+        return value
+    }
+
+    if (Array.isArray(value)) {
+        return value.map((item) => redactSensitiveInfo(item))
+    }
+
+    if (typeof value === 'object') {
+        const result: Record<string, any> = {}
+        for (const [key, val] of Object.entries(value)) {
+            const isSensitiveKey = SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(key))
+            if (isSensitiveKey) {
+                result[key] = REDACTED_VALUE
+            } else {
+                result[key] = redactSensitiveInfo(val)
+            }
+        }
+        return result
+    }
+
+    return value
+}
+
+const MCPStdioConfigSchema = z.object({
+    command: z.string().min(1, 'Command is required'),
+    args: z.array(z.string()).optional(),
+    env: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional()
+})
+
+const MCPRemoteConfigSchema = z.object({
+    url: z.string().url('Invalid URL format'),
+    headers: z.record(z.string(), z.string()).optional()
+})
+
+const MCPConfigSchema = z.union([
+    MCPStdioConfigSchema,
+    MCPRemoteConfigSchema,
+    z.intersection(MCPStdioConfigSchema, MCPRemoteConfigSchema)
+])
+
+export type MCPServerConfig = z.infer<typeof MCPConfigSchema>
+
+export const validateMCPConfigSchema = (config: unknown): MCPServerConfig => {
+    try {
+        return MCPConfigSchema.parse(config)
+    } catch (error) {
+        if (error instanceof z.ZodError) {
+            const issues = error.issues.map((issue) => {
+                const path = issue.path.length > 0 ? ` at "${issue.path.join('.')}"` : ''
+                return `${issue.message}${path}`
+            })
+            throw new Error(`Invalid MCP configuration: ${issues.join(', ')}`)
+        }
+        throw new Error('Invalid MCP configuration')
+    }
+}
 
 export class MCPToolkit extends BaseToolkit {
     tools: Tool[] = []
@@ -362,32 +455,139 @@ export const validateCommandFlags = (command: string, args: string[]): void => {
     }
 }
 
+export const ALLOWED_MCP_COMMANDS = ['node', 'npx', 'python', 'python3', 'docker'] as const
+
+const MAX_ARG_LENGTH = 2048
+const MAX_ARGS_COUNT = 100
+const MAX_ENV_COUNT = 50
+const MAX_HEADER_COUNT = 50
+const MAX_HEADER_VALUE_LENGTH = 4096
+
 export const validateMCPServerConfig = (serverParams: any): void => {
-    // Validate the entire server configuration
-    if (!serverParams || typeof serverParams !== 'object') {
-        throw new Error('Invalid server configuration')
+    if (!serverParams || typeof serverParams !== 'object' || Array.isArray(serverParams)) {
+        throw new Error('Invalid server configuration: must be an object')
     }
 
-    // Command allowlist - only allow specific safe commands
-    const allowedCommands = ['node', 'npx', 'python', 'python3', 'docker']
+    validateMCPConfigSchema(serverParams)
 
-    if (serverParams.command && !allowedCommands.includes(serverParams.command)) {
-        throw new Error(`Command '${serverParams.command}' is not allowed. Allowed commands: ${allowedCommands.join(', ')}`)
+    if (serverParams.command) {
+        if (typeof serverParams.command !== 'string') {
+            throw new Error('Command must be a string')
+        }
+
+        const commandLower = serverParams.command.toLowerCase()
+        if (!ALLOWED_MCP_COMMANDS.includes(commandLower as any)) {
+            throw new Error(
+                `Command '${redactSensitiveInfo(serverParams.command)}' is not allowed. Allowed commands: ${ALLOWED_MCP_COMMANDS.join(', ')}`
+            )
+        }
+
+        if (serverParams.command.includes('\0')) {
+            throw new Error('Command contains null byte')
+        }
     }
 
-    // Validate arguments if present
-    if (serverParams.args && Array.isArray(serverParams.args)) {
+    if (serverParams.args !== undefined) {
+        if (!Array.isArray(serverParams.args)) {
+            throw new Error('Arguments must be an array')
+        }
+
+        if (serverParams.args.length > MAX_ARGS_COUNT) {
+            throw new Error(`Too many arguments: maximum ${MAX_ARGS_COUNT} allowed`)
+        }
+
+        for (const arg of serverParams.args) {
+            if (typeof arg !== 'string') {
+                throw new Error('All arguments must be strings')
+            }
+            if (arg.length > MAX_ARG_LENGTH) {
+                throw new Error(`Argument too long: maximum ${MAX_ARG_LENGTH} characters allowed`)
+            }
+        }
+
         validateArgsForLocalFileAccess(serverParams.args)
         validateCommandInjection(serverParams.args)
 
-        // Validate command-specific dangerous flags
         if (serverParams.command) {
             validateCommandFlags(serverParams.command, serverParams.args)
         }
     }
 
-    // Validate environment variables
-    if (serverParams.env) {
+    if (serverParams.env !== undefined) {
+        if (typeof serverParams.env !== 'object' || serverParams.env === null || Array.isArray(serverParams.env)) {
+            throw new Error('Environment variables must be an object')
+        }
+
+        const envKeys = Object.keys(serverParams.env)
+        if (envKeys.length > MAX_ENV_COUNT) {
+            throw new Error(`Too many environment variables: maximum ${MAX_ENV_COUNT} allowed`)
+        }
+
+        for (const [key, value] of Object.entries(serverParams.env)) {
+            if (typeof key !== 'string' || key.length === 0) {
+                throw new Error('Environment variable key must be a non-empty string')
+            }
+            if (key.includes('\0') || key.includes('=')) {
+                throw new Error(`Invalid environment variable key: '${key}'`)
+            }
+            if (value !== undefined && typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+                throw new Error(`Environment variable '${key}' must be string, number, or boolean`)
+            }
+        }
+
         validateEnvironmentVariables(serverParams.env)
+    }
+
+    if (serverParams.url !== undefined) {
+        if (typeof serverParams.url !== 'string') {
+            throw new Error('URL must be a string')
+        }
+        if (serverParams.url.length === 0) {
+            throw new Error('URL cannot be empty')
+        }
+        if (serverParams.url.includes('\0')) {
+            throw new Error('URL contains null byte')
+        }
+
+        try {
+            const parsedUrl = new URL(serverParams.url)
+            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+                throw new Error(`URL protocol '${parsedUrl.protocol}' is not allowed. Only http: and https: are allowed.`)
+            }
+        } catch (error) {
+            if (error instanceof Error && error.message.includes('protocol')) {
+                throw error
+            }
+            throw new Error(`Invalid URL format: ${redactSensitiveInfo(serverParams.url)}`)
+        }
+    }
+
+    if (serverParams.headers !== undefined) {
+        if (typeof serverParams.headers !== 'object' || serverParams.headers === null || Array.isArray(serverParams.headers)) {
+            throw new Error('Headers must be an object')
+        }
+
+        const headerKeys = Object.keys(serverParams.headers)
+        if (headerKeys.length > MAX_HEADER_COUNT) {
+            throw new Error(`Too many headers: maximum ${MAX_HEADER_COUNT} allowed`)
+        }
+
+        for (const [key, value] of Object.entries(serverParams.headers)) {
+            if (typeof key !== 'string' || key.length === 0) {
+                throw new Error('Header key must be a non-empty string')
+            }
+            if (key.includes('\0') || key.includes('\n') || key.includes('\r')) {
+                throw new Error(`Invalid header key: contains control characters`)
+            }
+            if (typeof value !== 'string') {
+                throw new Error(`Header value for '${key}' must be a string`)
+            }
+            if (value.length > MAX_HEADER_VALUE_LENGTH) {
+                throw new Error(`Header value for '${key}' too long: maximum ${MAX_HEADER_VALUE_LENGTH} characters`)
+            }
+            if (value.includes('\0') || value.includes('\n') || value.includes('\r')) {
+                throw new Error(`Header value for '${key}' contains control characters`)
+            }
+        }
     }
 }
