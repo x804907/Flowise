@@ -672,6 +672,8 @@ export const buildFlow = async ({
                             const hitEntry = nodeExecutionCache.markAsHit(cacheEntry)
                             nodeCacheEntries.push(hitEntry)
                             flowNodes[nodeIndex].data.instance = outputResult
+                            flowNodes[nodeIndex].data.cacheStatus = NodeExecutionCacheStatus.HIT
+                            flowNodes[nodeIndex].data.cacheKey = cacheKey.substring(0, 16) + '...'
                             initializedNodes.add(reactFlowNode.data.id)
                             continue
                         }
