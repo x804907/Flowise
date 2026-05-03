@@ -429,6 +429,14 @@ class Start_Agentflow implements INode {
                 type: 'boolean',
                 description: 'Persist the state in the same session',
                 optional: true
+            },
+            {
+                label: 'Enable Checkpoint Recovery',
+                name: 'enableCheckpointRecovery',
+                type: 'boolean',
+                description: 'Enable checkpoint recovery to resume from failed node without re-running successful nodes',
+                optional: true,
+                default: false
             }
         ]
     }
@@ -438,6 +446,7 @@ class Start_Agentflow implements INode {
         const startInputType = nodeData.inputs?.startInputType as string
         const startEphemeralMemory = nodeData.inputs?.startEphemeralMemory as boolean
         const startPersistState = nodeData.inputs?.startPersistState as boolean
+        const enableCheckpointRecovery = nodeData.inputs?.enableCheckpointRecovery as boolean
 
         let flowStateArray = []
         if (_flowState) {
@@ -512,6 +521,10 @@ class Start_Agentflow implements INode {
 
         if (startPersistState) {
             outputData.persistState = true
+        }
+
+        if (enableCheckpointRecovery) {
+            outputData.enableCheckpointRecovery = true
         }
 
         const returnOutput = {
