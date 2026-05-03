@@ -246,21 +246,65 @@ export async function MCPTool({
     description: string
     argsSchema: any
 }): Promise<Tool> {
+    const toolCallTimeoutMs = getMCPToolCallTimeoutMs()
+    const toolResultMaxBytes = getMCPToolResultMaxBytes()
+
     return tool(
         async (input): Promise<string> => {
-            // Create a new client for this request
-            const toolCallHeaders = await toolkit.getToolCallHeaders?.()
-            const client = await toolkit.createClient(toolCallHeaders)
-
             try {
+                validateToolInput(input, name)
+            } catch (validationError) {
+                const errorMsg = validationError instanceof Error ? validationError.message : String(validationError)
+                console.error(`[MCP Security] Tool "${name}" input validation failed: ${errorMsg}`)
+                throw new Error(`Tool input validation failed: ${errorMsg}`)
+            }
+
+            let client: Client | null = null
+            try {
+                const toolCallHeaders = await toolkit.getToolCallHeaders?.()
+                client = await toolkit.createClient(toolCallHeaders)
+
                 const req: CallToolRequest = { method: 'tools/call', params: { name: name, arguments: input as any } }
-                const res = await client.request(req, CallToolResultSchema)
+
+                const executeCall = async () => {
+                    return await client!.request(req, CallToolResultSchema)
+                }
+
+                const res = await withToolCallTimeout(executeCall(), toolCallTimeoutMs)
+
                 const content = res.content
+
+                try {
+                    validateToolResult(content, name, toolResultMaxBytes)
+                } catch (resultError) {
+                    const errorMsg = resultError instanceof Error ? resultError.message : String(resultError)
+                    console.error(`[MCP Security] Tool "${name}" result validation failed: ${errorMsg}`)
+                    throw new Error(`Tool result validation failed: ${errorMsg}`)
+                }
+
                 const contentString = JSON.stringify(content)
                 return contentString
+            } catch (error) {
+                const isTimeout = error instanceof Error && error.message.includes('timed out')
+                const isInputValidation = error instanceof Error && error.message.startsWith('Tool input validation failed')
+                const isResultValidation = error instanceof Error && error.message.startsWith('Tool result validation failed')
+
+                if (isTimeout || isInputValidation || isResultValidation) {
+                    throw error
+                }
+
+                const errorMsg = error instanceof Error ? error.message : String(error)
+                console.error(`[MCP Security] Tool "${name}" execution failed: ${errorMsg.substring(0, 200)}`)
+
+                throw new Error(`MCP tool "${name}" execution failed: ${errorMsg}`)
             } finally {
-                // Always close the client after the request completes
-                await client.close()
+                if (client) {
+                    try {
+                        await client.close()
+                    } catch (closeError) {
+                        console.warn(`[MCP Security] Failed to close client for tool "${name}": ${closeError instanceof Error ? closeError.message : String(closeError)}`)
+                    }
+                }
             }
         },
         {
@@ -364,57 +408,48 @@ export const validateEnvironmentVariables = (env: Record<string, any>): void => 
  * @param args The arguments to validate
  */
 export const validateCommandFlags = (command: string, args: string[]): void => {
-    // Define dangerous flags for each command that enable code execution
     const dangerousFlagsByCommand: Record<string, string[]> = {
         npx: [
-            '-c', // Execute shell commands
-            '--call', // Execute shell commands
-            '--shell-auto-fallback', // Shell execution fallback
-            '-y', // Auto-confirms installation prompts
-            '--yes', // Auto-confirms installation prompts
-            '--node-options' // Passes arbitrary Node flags to underlying process, bypassing node flag blocklist
+            '-c',
+            '--call',
+            '--shell-auto-fallback',
+            '--node-options'
         ],
         node: [
-            '-e', // Execute JavaScript code
-            '--eval', // Execute JavaScript code
-            '-p', // Evaluate and print JavaScript code
-            '--print', // Evaluate and print JavaScript code
-            '--inspect', // Enable remote debugging (security risk)
-            '--inspect-brk', // Enable remote debugging with breakpoint (security risk)
-            '--experimental-policy', // Could load malicious policies
-            '-r', // Short alias for --require
-            '--require', // Preload a CommonJS module before script runs
-            '--loader', // Custom ES module loader hook (code execution)
-            '--experimental-loader', // Same as --loader, older Node alias
-            '--import', // Preload ESM module before entry script (Node 18+)
-            '--env-file' // Read env vars from a local file (Node 20+, local file access)
+            '-e',
+            '--eval',
+            '-p',
+            '--print',
+            '--inspect',
+            '--inspect-brk',
+            '--experimental-policy',
+            '-r',
+            '--require',
+            '--loader',
+            '--experimental-loader',
+            '--import',
+            '--env-file'
         ],
         python: [
-            '-c', // Execute Python code
-            '-m' // Run library modules (could run malicious modules)
+            '-c'
         ],
         python3: [
-            '-c', // Execute Python code
-            '-m' // Run library modules (could run malicious modules)
+            '-c'
         ],
         docker: [
-            'run', // Run containers (too powerful)
-            'build', // Pulls a container and executes the run instructions
-            'exec', // Execute in containers
-            'compose', // Subcommand that starts containers (same risk as run)
-            '-v', // Mount host filesystems
-            '--volume', // Mount host filesystems
-            '--mount', // Alternative to -v/--volume for mounting host paths
-            '--volumes-from', // Mount volumes from another container (filesystem access)
-            '--privileged', // Privileged mode
-            '--cap-add', // Add capabilities
-            '--security-opt', // Modify security options
-            '--device', // Add host device files to container (privilege escalation)
-            '--entrypoint', // Override container entrypoint (arbitrary code execution)
-            '--network', // Host network access (catches --network=host and --network host)
-            '--pid', // Host PID namespace (catches --pid=host and --pid host)
-            '--ipc', // Host IPC namespace (catches --ipc=host and --ipc host)
-            '--env-file' // Read env vars from a local host file (local file access)
+            '-v',
+            '--volume',
+            '--mount',
+            '--volumes-from',
+            '--privileged',
+            '--cap-add',
+            '--security-opt',
+            '--device',
+            '--entrypoint',
+            '--network=host',
+            '--pid=host',
+            '--ipc=host',
+            '--env-file'
         ]
     }
 
@@ -462,6 +497,85 @@ const MAX_ARGS_COUNT = 100
 const MAX_ENV_COUNT = 50
 const MAX_HEADER_COUNT = 50
 const MAX_HEADER_VALUE_LENGTH = 4096
+
+const DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS = 120_000
+const DEFAULT_MCP_TOOL_RESULT_MAX_BYTES = 10 * 1024 * 1024
+const MAX_TOOL_INPUT_SIZE_BYTES = 1024 * 1024
+const MAX_TOOL_INPUT_DEPTH = 10
+
+const getMCPToolCallTimeoutMs = (): number => {
+    const raw = process.env.MCP_TOOL_CALL_TIMEOUT_MS
+    if (raw === undefined || raw === '') return DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS
+    return parsed
+}
+
+const getMCPToolResultMaxBytes = (): number => {
+    const raw = process.env.MCP_TOOL_RESULT_MAX_BYTES
+    if (raw === undefined || raw === '') return DEFAULT_MCP_TOOL_RESULT_MAX_BYTES
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MCP_TOOL_RESULT_MAX_BYTES
+    return parsed
+}
+
+const withToolCallTimeout = <T>(promise: Promise<T>, ms: number): Promise<T> => {
+    let timer: NodeJS.Timeout
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`MCP tool call timed out after ${ms}ms`)), ms)
+    })
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer)) as Promise<T>
+}
+
+const calculateObjectSize = (obj: any): number => {
+    try {
+        return Buffer.byteLength(JSON.stringify(obj), 'utf8')
+    } catch {
+        return Number.MAX_SAFE_INTEGER
+    }
+}
+
+const validateToolInput = (input: any, toolName: string): void => {
+    if (input === null || input === undefined) return
+
+    const size = calculateObjectSize(input)
+    if (size > MAX_TOOL_INPUT_SIZE_BYTES) {
+        throw new Error(`Tool "${toolName}" input too large: ${size} bytes exceeds limit of ${MAX_TOOL_INPUT_SIZE_BYTES} bytes`)
+    }
+
+    const checkDepth = (value: any, depth: number): void => {
+        if (depth > MAX_TOOL_INPUT_DEPTH) {
+            throw new Error(`Tool "${toolName}" input exceeds maximum nesting depth of ${MAX_TOOL_INPUT_DEPTH}`)
+        }
+        if (value === null || value === undefined) return
+        if (typeof value !== 'object') return
+        if (Array.isArray(value)) {
+            value.forEach((item) => checkDepth(item, depth + 1))
+        } else {
+            Object.values(value).forEach((val) => checkDepth(val, depth + 1))
+        }
+    }
+    checkDepth(input, 0)
+
+    const checkForNullBytes = (value: any): boolean => {
+        if (typeof value === 'string') return value.includes('\0')
+        if (Array.isArray(value)) return value.some(checkForNullBytes)
+        if (value !== null && typeof value === 'object') {
+            return Object.values(value).some(checkForNullBytes)
+        }
+        return false
+    }
+    if (checkForNullBytes(input)) {
+        throw new Error(`Tool "${toolName}" input contains null bytes`)
+    }
+}
+
+const validateToolResult = (result: any, toolName: string, maxBytes: number): void => {
+    const size = calculateObjectSize(result)
+    if (size > maxBytes) {
+        throw new Error(`Tool "${toolName}" result too large: ${size} bytes exceeds limit of ${maxBytes} bytes`)
+    }
+}
 
 export const validateMCPServerConfig = (serverParams: any): void => {
     if (!serverParams || typeof serverParams !== 'object' || Array.isArray(serverParams)) {

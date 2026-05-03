@@ -8,21 +8,6 @@ import { z } from 'zod/v3'
 
 const MAX_CONFIG_SIZE = 64 * 1024
 
-const isSecurityCheckEnabled = (): boolean => {
-    const securityCheck = process.env.CUSTOM_MCP_SECURITY_CHECK
-    if (securityCheck === undefined || securityCheck === null) {
-        return true
-    }
-    const lowerCheck = securityCheck.toLowerCase().trim()
-    if (lowerCheck === 'false' || lowerCheck === '0' || lowerCheck === 'no') {
-        console.warn(
-            '[MCP Security] WARNING: CUSTOM_MCP_SECURITY_CHECK is disabled. This is strongly discouraged in production environments.'
-        )
-        return false
-    }
-    return true
-}
-
 const parseMCPServerConfig = (configString: string): any => {
     if (typeof configString !== 'string') {
         throw new Error('MCP Server Config must be a string')
@@ -212,15 +197,12 @@ class Custom_MCP implements INode {
                 throw new Error('Invalid MCP config: expected an object')
             }
 
-            const securityEnabled = isSecurityCheckEnabled()
-            if (securityEnabled) {
-                try {
-                    validateMCPServerConfig(serverParams)
-                } catch (validationError) {
-                    const redactedConfig = redactSensitiveInfo(serverParams)
-                    console.error(`[MCP Security] Validation failed for config: ${JSON.stringify(redactedConfig)}`)
-                    throw new Error(`Security validation failed: ${(validationError as Error).message}`)
-                }
+            try {
+                validateMCPServerConfig(serverParams)
+            } catch (validationError) {
+                const redactedConfig = redactSensitiveInfo(serverParams)
+                console.error(`[MCP Security] Validation failed for config: ${JSON.stringify(redactedConfig)}`)
+                throw new Error(`Security validation failed: ${(validationError as Error).message}`)
             }
 
             let toolkit: MCPToolkit

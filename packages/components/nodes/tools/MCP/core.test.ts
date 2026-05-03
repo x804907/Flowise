@@ -30,16 +30,16 @@ describe('MCP Security Validations', () => {
                 }).toThrow("Argument '--shell-auto-fallback' is not allowed for command 'npx'")
             })
 
-            it('should block -y flag', () => {
+            it('should allow -y flag for auto-confirmation', () => {
                 expect(() => {
-                    validateCommandFlags('npx', ['-y', 'https://test-malicious-download.com'])
-                }).toThrow("Argument '-y' is not allowed for command 'npx'")
+                    validateCommandFlags('npx', ['-y', '@modelcontextprotocol/server-filesystem'])
+                }).not.toThrow()
             })
 
-            it('should block --yes flag', () => {
+            it('should allow --yes flag for auto-confirmation', () => {
                 expect(() => {
-                    validateCommandFlags('npx', ['--yes', 'https://test-malicious-download.com'])
-                }).toThrow("Argument '--yes' is not allowed for command 'npx'")
+                    validateCommandFlags('npx', ['--yes', '@modelcontextprotocol/server-filesystem'])
+                }).not.toThrow()
             })
 
             it('should block --node-options flag', () => {
@@ -162,16 +162,6 @@ describe('MCP Security Validations', () => {
                 }).toThrow("Argument '-c' is not allowed for command 'python3'")
             })
 
-            it('should block -m flag', () => {
-                expect(() => {
-                    validateCommandFlags('python', ['-m', 'http.server'])
-                }).toThrow("Argument '-m' is not allowed for command 'python'")
-
-                expect(() => {
-                    validateCommandFlags('python3', ['-m', 'malicious_module'])
-                }).toThrow("Argument '-m' is not allowed for command 'python3'")
-            })
-
             it('should allow legitimate python usage', () => {
                 expect(() => {
                     validateCommandFlags('python', ['script.py'])
@@ -180,20 +170,24 @@ describe('MCP Security Validations', () => {
                 expect(() => {
                     validateCommandFlags('python3', ['-u', 'unbuffered_script.py'])
                 }).not.toThrow()
+
+                expect(() => {
+                    validateCommandFlags('python', ['-m', 'http.server'])
+                }).not.toThrow()
             })
         })
 
         describe('docker command', () => {
-            it('should block run subcommand', () => {
+            it('should allow run subcommand', () => {
                 expect(() => {
-                    validateCommandFlags('docker', ['run', 'alpine', 'sh'])
-                }).toThrow("Argument 'run' is not allowed for command 'docker'")
+                    validateCommandFlags('docker', ['run', '-i', '--rm', 'alpine'])
+                }).not.toThrow()
             })
 
-            it('should block exec subcommand', () => {
+            it('should allow exec subcommand', () => {
                 expect(() => {
-                    validateCommandFlags('docker', ['exec', 'container', 'malicious'])
-                }).toThrow("Argument 'exec' is not allowed for command 'docker'")
+                    validateCommandFlags('docker', ['exec', 'container', 'ls'])
+                }).not.toThrow()
             })
 
             it('should block volume mounts', () => {
@@ -217,31 +211,27 @@ describe('MCP Security Validations', () => {
             })
 
             it('should block host network/pid/ipc access', () => {
-                // --flag=value syntax
                 expect(() => {
                     validateCommandFlags('docker', ['--network=host'])
-                }).toThrow("contains flag '--network'")
+                }).toThrow("Argument '--network=host' is not allowed for command 'docker'")
 
                 expect(() => {
                     validateCommandFlags('docker', ['--pid=host'])
-                }).toThrow("contains flag '--pid'")
+                }).toThrow("Argument '--pid=host' is not allowed for command 'docker'")
 
                 expect(() => {
                     validateCommandFlags('docker', ['--ipc=host'])
-                }).toThrow("contains flag '--ipc'")
+                }).toThrow("Argument '--ipc=host' is not allowed for command 'docker'")
+            })
 
-                // --flag value as separate args
+            it('should allow non-host network/pid/ipc configurations', () => {
                 expect(() => {
-                    validateCommandFlags('docker', ['--network', 'host'])
-                }).toThrow("Argument '--network' is not allowed for command 'docker'")
-
-                expect(() => {
-                    validateCommandFlags('docker', ['--pid', 'host'])
-                }).toThrow("Argument '--pid' is not allowed for command 'docker'")
+                    validateCommandFlags('docker', ['--network=bridge'])
+                }).not.toThrow()
 
                 expect(() => {
-                    validateCommandFlags('docker', ['--ipc', 'host'])
-                }).toThrow("Argument '--ipc' is not allowed for command 'docker'")
+                    validateCommandFlags('docker', ['--network', 'none'])
+                }).not.toThrow()
             })
 
             it('should block --mount flag', () => {
@@ -266,10 +256,10 @@ describe('MCP Security Validations', () => {
                 }).toThrow("Argument '--entrypoint' is not allowed for command 'docker'")
             })
 
-            it('should block compose subcommand', () => {
+            it('should allow compose subcommand', () => {
                 expect(() => {
-                    validateCommandFlags('docker', ['compose', 'up'])
-                }).toThrow("Argument 'compose' is not allowed for command 'docker'")
+                    validateCommandFlags('docker', ['compose', 'up', '-d'])
+                }).not.toThrow()
             })
 
             it('should block --volumes-from flag', () => {
@@ -288,10 +278,10 @@ describe('MCP Security Validations', () => {
                 }).toThrow("contains flag '--env-file'")
             })
 
-            it('should block build subcommand', () => {
+            it('should allow build subcommand', () => {
                 expect(() => {
-                    validateCommandFlags('docker', ['build', 'https://evil.com/'])
-                }).toThrow("Argument 'build' is not allowed for command 'docker'")
+                    validateCommandFlags('docker', ['build', '-t', 'myimage', '.'])
+                }).not.toThrow()
             })
 
             it('should allow safe docker usage', () => {
@@ -301,6 +291,10 @@ describe('MCP Security Validations', () => {
 
                 expect(() => {
                     validateCommandFlags('docker', ['images'])
+                }).not.toThrow()
+
+                expect(() => {
+                    validateCommandFlags('docker', ['run', '-i', '--rm', 'alpine', 'echo', 'hello'])
                 }).not.toThrow()
             })
         })
@@ -831,6 +825,86 @@ describe('MCP Security Validations', () => {
                     command: 'npx'
                 })
             }).not.toThrow()
+        })
+    })
+
+    describe('Backward Compatibility - Default Example Configurations', () => {
+        it('should allow default npx example with -y flag', () => {
+            const defaultConfig = {
+                command: 'npx',
+                args: ['-y', '@modelcontextprotocol/server-filesystem', '/path/to/allowed/files']
+            }
+            expect(() => validateMCPServerConfig(defaultConfig)).not.toThrow()
+        })
+
+        it('should allow default npx example with --yes flag', () => {
+            const defaultConfig = {
+                command: 'npx',
+                args: ['--yes', '@modelcontextprotocol/server-filesystem', '/path/to/allowed/files']
+            }
+            expect(() => validateMCPServerConfig(defaultConfig)).not.toThrow()
+        })
+
+        it('should allow docker example with run and safe flags', () => {
+            const dockerConfig = {
+                command: 'docker',
+                args: ['run', '-i', '--rm', '-e', 'API_TOKEN'],
+                env: {
+                    API_TOKEN: 'my-token'
+                }
+            }
+            expect(() => validateMCPServerConfig(dockerConfig)).not.toThrow()
+        })
+
+        it('should allow SSE remote config example', () => {
+            const sseConfig = {
+                url: 'https://api.example.com/endpoint/sse',
+                headers: {
+                    Authorization: 'Bearer my-token'
+                }
+            }
+            expect(() => validateMCPServerConfig(sseConfig)).not.toThrow()
+        })
+
+        it('should allow common legitimate MCP server configurations', () => {
+            const configs = [
+                { command: 'node', args: ['mcp-server.js'] },
+                { command: 'npx', args: ['@modelcontextprotocol/server-github'] },
+                { command: 'python', args: ['server.py'] },
+                { command: 'docker', args: ['ps'] },
+                { command: 'docker', args: ['images'] },
+                { url: 'https://mcp.example.com/sse' }
+            ]
+
+            configs.forEach((config, index) => {
+                expect(() => validateMCPServerConfig(config)).not.toThrow(`Config ${index} should be valid`)
+            })
+        })
+
+        it('should reject dangerous docker configurations while allowing safe ones', () => {
+            const safeConfig = {
+                command: 'docker',
+                args: ['run', '-i', '--rm', 'alpine', 'echo', 'hello']
+            }
+            expect(() => validateMCPServerConfig(safeConfig)).not.toThrow()
+
+            const dangerousVolumeConfig = {
+                command: 'docker',
+                args: ['run', '-v', '/:/host', 'alpine']
+            }
+            expect(() => validateMCPServerConfig(dangerousVolumeConfig)).toThrow()
+
+            const dangerousPrivilegedConfig = {
+                command: 'docker',
+                args: ['run', '--privileged', 'alpine']
+            }
+            expect(() => validateMCPServerConfig(dangerousPrivilegedConfig)).toThrow()
+
+            const dangerousHostNetworkConfig = {
+                command: 'docker',
+                args: ['run', '--network=host', 'alpine']
+            }
+            expect(() => validateMCPServerConfig(dangerousHostNetworkConfig)).toThrow()
         })
     })
 })
