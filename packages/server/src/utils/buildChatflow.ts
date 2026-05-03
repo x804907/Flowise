@@ -72,6 +72,11 @@ import { OMIT_QUEUE_JOB_DATA } from './constants'
 import { executeAgentFlow } from './buildAgentflow'
 import { Workspace } from '../enterprise/database/entities/workspace.entity'
 import { Organization } from '../enterprise/database/entities/organization.entity'
+import {
+    NodeExecutionCache,
+    INodeExecutionCacheEntry,
+    createNodeExecutionCache
+} from './NodeExecutionCache'
 
 const shouldAutoPlayTTS = (textToSpeechConfig: string | undefined | null): boolean => {
     if (!textToSpeechConfig) return false
@@ -568,6 +573,16 @@ export const executeFlow = async ({
 
     logger.debug(`[server]: [${orgId}]: Start building flow ${chatflowid}`)
 
+    const nodeExecutionCache = createNodeExecutionCache(
+        undefined,
+        chatId,
+        sessionId,
+        {
+            enabled: process.env.NODE_EXECUTION_CACHE_ENABLED === 'true'
+        }
+    )
+    const nodeCacheEntries: INodeExecutionCacheEntry[] = []
+
     /*** BFS to traverse from Starting Nodes to Ending Node ***/
     const reactFlowNodes = await buildFlow({
         startingNodeIds,
@@ -598,8 +613,17 @@ export const executeFlow = async ({
         workspaceId,
         subscriptionId,
         updateStorageUsage,
-        checkStorage
+        checkStorage,
+        nodeExecutionCache,
+        nodeCacheEntries
     })
+
+    if (nodeExecutionCache.isEnabled()) {
+        const stats = nodeExecutionCache.getStats()
+        logger.debug(
+            `[server]: [${orgId}]: Node execution cache stats - Total: ${stats.totalEntries}, Hits: ${stats.hitCount}, Misses: ${stats.missCount}, Failed: ${stats.failedCount}`
+        )
+    }
 
     const setVariableNodesOutput = getSetVariableNodesOutput(reactFlowNodes)
 

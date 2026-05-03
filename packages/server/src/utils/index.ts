@@ -63,6 +63,12 @@ import {
     SecretsManagerClient,
     SecretsManagerClientConfig
 } from '@aws-sdk/client-secrets-manager'
+import {
+    NodeExecutionCache,
+    NodeExecutionCacheStatus,
+    INodeExecutionCacheEntry,
+    createNodeExecutionCache
+} from './NodeExecutionCache'
 
 export const QUESTION_VAR_PREFIX = 'question'
 export const FILE_ATTACHMENT_PREFIX = 'file_attachment'
@@ -507,6 +513,8 @@ type BuildFlowParams = {
     uploadedFilesContent?: string
     updateStorageUsage?: (orgId: string, workspaceId: string, totalSize: number, usageCacheManager?: any) => void
     checkStorage?: (orgId: string, subscriptionId: string, usageCacheManager: any) => Promise<any>
+    nodeExecutionCache?: NodeExecutionCache
+    nodeCacheEntries?: INodeExecutionCacheEntry[]
 }
 
 /**
@@ -543,7 +551,9 @@ export const buildFlow = async ({
     subscriptionId,
     usageCacheManager,
     updateStorageUsage,
-    checkStorage
+    checkStorage,
+    nodeExecutionCache,
+    nodeCacheEntries = []
 }: BuildFlowParams) => {
     const flowNodes = cloneDeep(reactFlowNodes)
 
@@ -635,29 +645,92 @@ export const buildFlow = async ({
             ) {
                 initializedNodes.add(nodeId)
             } else {
-                logger.debug(`[server]: [${orgId}]: Initializing ${reactFlowNode.data.label} (${reactFlowNode.data.id})`)
+                const nodeName = reactFlowNode.data.name
+                const nodeLabel = reactFlowNode.data.label
+                const nodeCategory = reactFlowNode.data.category
                 const finalQuestion = uploadedFilesContent ? `${uploadedFilesContent}\n\n${question}` : question
-                let outputResult = await newNodeInstance.init(reactFlowNodeData, finalQuestion, {
-                    orgId,
-                    workspaceId,
-                    subscriptionId,
-                    chatId,
-                    sessionId,
-                    chatflowid,
-                    chatHistory,
-                    logger,
-                    appDataSource,
-                    databaseEntities,
-                    cachePool,
-                    usageCacheManager,
-                    isUpsert,
-                    dynamicVariables,
-                    uploads,
-                    baseURL,
-                    componentNodes,
-                    updateStorageUsage,
-                    checkStorage
-                })
+                let outputResult: any
+                let cacheEntry: INodeExecutionCacheEntry | undefined
+                let cacheKey: string | null = null
+                const executionStartTime = Date.now()
+
+                if (nodeExecutionCache && nodeExecutionCache.isEnabled() && !isUpsert) {
+                    cacheKey = nodeExecutionCache.generateCacheKey(
+                        nodeName,
+                        nodeCategory,
+                        reactFlowNodeData.inputs || {},
+                        { question: finalQuestion }
+                    )
+
+                    if (cacheKey) {
+                        cacheEntry = nodeExecutionCache.get(cacheKey)
+                        if (cacheEntry) {
+                            logger.debug(
+                                `[server]: [${orgId}]: Cache HIT - Reusing result for ${nodeLabel} (${nodeId})`
+                            )
+                            outputResult = cacheEntry.output
+                            const hitEntry = nodeExecutionCache.markAsHit(cacheEntry)
+                            nodeCacheEntries.push(hitEntry)
+                            flowNodes[nodeIndex].data.instance = outputResult
+                            initializedNodes.add(reactFlowNode.data.id)
+                            continue
+                        }
+                    }
+                }
+
+                logger.debug(`[server]: [${orgId}]: Initializing ${nodeLabel} (${nodeId})`)
+                try {
+                    outputResult = await newNodeInstance.init(reactFlowNodeData, finalQuestion, {
+                        orgId,
+                        workspaceId,
+                        subscriptionId,
+                        chatId,
+                        sessionId,
+                        chatflowid,
+                        chatHistory,
+                        logger,
+                        appDataSource,
+                        databaseEntities,
+                        cachePool,
+                        usageCacheManager,
+                        isUpsert,
+                        dynamicVariables,
+                        uploads,
+                        baseURL,
+                        componentNodes,
+                        updateStorageUsage,
+                        checkStorage
+                    })
+                } catch (executionError: any) {
+                    if (nodeExecutionCache && cacheKey) {
+                        const failedEntry = nodeExecutionCache.markAsFailed(
+                            cacheKey,
+                            nodeId,
+                            nodeName,
+                            nodeLabel,
+                            nodeCategory,
+                            reactFlowNodeData.inputs || {},
+                            executionError
+                        )
+                        nodeCacheEntries.push(failedEntry)
+                    }
+                    throw executionError
+                }
+
+                const executionTimeMs = Date.now() - executionStartTime
+                if (nodeExecutionCache && cacheKey && nodeExecutionCache.isEnabled()) {
+                    const storedEntry = nodeExecutionCache.set(
+                        cacheKey,
+                        nodeId,
+                        nodeName,
+                        nodeLabel,
+                        nodeCategory,
+                        reactFlowNodeData.inputs || {},
+                        outputResult,
+                        executionTimeMs
+                    )
+                    nodeCacheEntries.push(storedEntry)
+                }
 
                 // Save dynamic variables
                 if (reactFlowNode.data.name === 'setVariable') {
